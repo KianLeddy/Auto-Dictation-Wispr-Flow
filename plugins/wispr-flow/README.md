@@ -6,6 +6,10 @@ A Windows community plugin for LearnHarness. This development build is version 1
 
 On built-in questions, Auto Wispr can start recording for an empty answer or reasoning field. Submitting asks Wispr to stop and waits for a matching transcript. An uncertain result can require review. Automatic recording is opt-in. Wispr Flow works independently of the planned Auto Dictation plugin.
 
+## Keyboard navigation
+
+On multiple-choice questions Auto Wispr leaves focus where it is when recording starts. Use Up and Down to highlight an option, Space to select it, Left and Right to adjust quiz confidence, and Enter to submit. Wispr focuses Your Thinking just before stopping for submission. If you want to stop manually with your Wispr shortcut, focus Your Thinking first so the transcript has a paste target. Tab switches between the rows and the editor.
+
 ## Submitting and recovering a recording
 
 - You can scroll up to review notes and return to the same question without losing recording ownership.

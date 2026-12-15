@@ -19,6 +19,32 @@ export function activate(ctx) {
   const handled = new WeakSet();
   let pending, timer, disposed = false;
 
+  // Only the free-text question whose recording we started may submit
+  // before its transcript arrives. LearnHarness finalizes and validates it.
+  let owner = null, pendingInput = false;
+  function recording() {
+    return !!document.querySelector('[data-testid="dictation-bar"]');
+  }
+  function ownsRecording() {
+    return !disposed && owner?.isConnected && visible(owner) &&
+      owner.closest(dockSelector) === singleVisible(dockSelector) && recording();
+  }
+  const unregister = ctx.registerSubmissionInterceptor({
+    id: 'auto-dictation-answer',
+    hasPendingInput(target) {
+      return target.type === 'answer' && !!ownsRecording();
+    },
+    async intercept() {} // Leave the native answer unchanged.
+  });
+  function refresh() {
+    if (!owner) return;
+    if (!owner.isConnected || !recording()) owner = null;
+    const next = !!ownsRecording();
+    if (next === pendingInput) return;
+    pendingInput = next;
+    ctx.refreshSubmissions();
+  }
+
   function cancel() {
     clearTimeout(timer);
     pending = null;
@@ -56,6 +82,7 @@ export function activate(ctx) {
 
   function scan() {
     if (disposed) return;
+    refresh();
     const next = candidate();
     if (same(pending, next)) return;
     cancel();
@@ -65,11 +92,14 @@ export function activate(ctx) {
       if (disposed || pending !== next) return;
       if (!same(next, candidate())) { cancel(); return scan(); }
       const { dock, editor, button } = next;
-      editor.focus({ preventScroll: true });
+      const textMode = !!editor.closest('[data-testid="answer-field"]');
+      if (textMode) editor.focus({ preventScroll: true });
       if (disposed || pending !== next) return;
-      if (document.activeElement !== editor || !same(next, candidate())) return cancel();
+      if ((textMode && document.activeElement !== editor) || !same(next, candidate())) return cancel();
       handled.add(dock);
       cancel();
+      // LearnHarness already routes speech to the question without focus.
+      owner = textMode ? editor : null;
       button.click();
     }, 350);
   }
@@ -95,7 +125,9 @@ export function activate(ctx) {
     ...['input', 'click', 'keydown', 'submit'].map(type => [document, type, manual])];
   for (const [target, type, handler] of listeners) target.addEventListener(type, handler, true);
   function dispose() {
+    if (disposed) return;
     disposed = true;
+    unregister();
     cancel();
     observer.disconnect();
     for (const [target, type, handler] of listeners) target.removeEventListener(type, handler, true);

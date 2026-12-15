@@ -294,7 +294,9 @@ function attachQuestions(ctx, report, auto, recoveryKey) {
     q.phase = 'starting';
     render();
     try {
-      focusEnd(q);
+      // LearnHarness reserves arrows and Space for editing inside a text field.
+      // Leave choice navigation alone until finish() needs a paste target.
+      if (!automatic || q.textMode) focusEnd(q);
       const { token, recovery } = await ctx.call('start', {});
       if (q.run !== run) return;
       if ((!eligible(q) && !folded(q)) || q.phase !== 'starting') {

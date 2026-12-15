@@ -4,7 +4,7 @@ const { JSDOM } = require('jsdom');
 const fs = require('node:fs');
 const path = require('node:path');
 const code = fs.readFileSync(path.join(__dirname, '../dist/main.js'), 'utf8');
-function setup(t, kind = 'thinking') {
+function setup(t, kind = 'answer') {
   const dom = new JSDOM('<body><button data-testid="dictation-toggle" aria-label="Start dictation"></button></body>',
     { runScripts: 'outside-only', pretendToBeVisual: true });
   const w = dom.window, d = w.document, button = d.querySelector('button');
@@ -25,16 +25,20 @@ function setup(t, kind = 'thinking') {
   button.onclick = () => starts.push(d.activeElement);
   const controller = new w.AbortController();
   const activate = w.eval(code.replace('export function activate','function activate') + '\nactivate');
-  const start = () => activate({ signal: controller.signal });
+  let hook, updates = 0;
+  const start = () => activate({ signal: controller.signal,
+    registerSubmissionInterceptor(value) { hook = value; return () => { hook = null; }; },
+    refreshSubmissions() { updates++; },
+  });
   async function tick(expected) {
     await Promise.resolve();
     for (const [key, fn] of [...clock]) if (clock.delete(key)) fn();
     await Promise.resolve();
     assert.equal(starts.length, expected);
-    if (expected) assert.ok(starts.every(el => el.matches('[contenteditable]')));
+    if (expected && kind === "answer") assert.ok(starts.every(el => el.matches('[contenteditable]')));
   }
   t.after(() => { controller.abort(); w.close(); });
-  return { w, d, dock, editor, button, start, tick, question, controller,
+  return { hook: () => hook, updates: () => updates, w, d, dock, editor, button, start, tick, question, controller,
     focus(value) { focused = value; w.dispatchEvent(new w.Event(value ? 'focus' : 'blur')); } };
 }
 for (const kind of ['answer','thinking']) test(kind + ' starts once, then allows a new question', async t => {
@@ -91,4 +95,37 @@ test('removing Wispr controls never starts mid-question', async t => {
 test('a late arriving button is usable', async t => {
   const x=setup(t); x.button.remove(); x.start(); await x.tick(0);
   x.d.body.append(x.button); await x.tick(1);
+});
+test('choice recording preserves keyboard navigation and requires a choice', async t => {
+  const x = setup(t, 'thinking');
+  const row = x.d.createElement('button');
+  x.dock.append(row);
+  row.focus();
+  x.start();
+  await x.tick(1);
+  assert.equal(x.d.activeElement, row);
+  x.button.dataset.testid = 'dictation-bar';
+  await x.tick(1);
+  assert.equal(x.hook().hasPendingInput({type:'answer'}), false);
+});
+for (const end of ['stop','replace','dispose']) test('only the active text recording is pending until ' + end, async t => {
+  const x = setup(t);
+  const dispose = x.start();
+  await x.tick(1);
+  const hook = x.hook(), pending = () => hook.hasPendingInput({type:'answer'});
+  assert.equal(pending(),false);
+  const bar = x.d.createElement('div');
+  bar.dataset.testid = 'dictation-bar';
+  x.d.body.append(bar);
+  await x.tick(1);
+  assert.equal(pending(),true);
+  assert.equal(hook.hasPendingInput({type:'thinking'}),false);
+  assert.equal(await hook.intercept({type:'answer'}),undefined);
+  assert.equal(x.updates(),1);
+  if (end === 'stop') bar.remove();
+  if (end === 'replace') { x.dock.remove(); x.question(); }
+  if (end === 'dispose') { dispose(); assert.equal(x.hook(),null); }
+  await x.tick(1);
+  assert.equal(pending(),false);
+  if (end !== 'dispose') assert.equal(x.updates(),2);
 });

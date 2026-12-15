@@ -337,7 +337,12 @@ test('24 successive questions with repeated submits and DOM changes', async t =>
     const mode = i%2 ? 'thinking' : 'answer';
     if (i) f.question(mode);
     else f.controls()[0].click();
-    await wait(240);
+    // The recorder starts after a render frame and a debounce. Under load a
+    // fixed sleep can submit five times while the fixture is still idle.
+    const deadline = Date.now() + 2500;
+    while (!f.d.querySelector('[data-wispr-controls]')?.textContent.includes('Wispr started') && Date.now() < deadline)
+      await wait(20);
+    assert.equal(f.calls.filter(name => name === 'start').length, i + 1);
     for (let j=0;j<10;j++) f.d.querySelector('main').append(f.d.createElement('span'));
     for (let j=0;j<5;j++) f.submit();
     f.paste();
@@ -802,3 +807,19 @@ for (const scenario of [
     assert.equal(f.calls.filter(c=>c==='stop').length,1);
   });
 }
+test('automatic choice dictation keeps the row focused until stop', async t => {
+  const f = await fixture(t, 'thinking', 'match', { 'get-settings': () => ({autoWispr:true}) });
+  const row = f.d.createElement('button');
+  f.d.querySelector('main').append(row);
+  row.focus();
+  await wait(300);
+  assert.ok(f.calls.includes('start'));
+  assert.equal(f.d.activeElement, row);
+  f.submit();
+  await wait(45);
+  assert.ok(f.calls.includes('stop'));
+  assert.equal(f.d.activeElement, f.editor());
+  f.paste();
+  await wait(220);
+  assert.equal(f.count(), 1);
+});

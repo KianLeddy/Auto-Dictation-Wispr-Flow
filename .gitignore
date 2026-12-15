@@ -1,0 +1,10 @@
+node_modules/
+dist/
+backup-*/
+*.exe
+*.zip
+*.log
+*.sqlite*
+.env*
+data/
+.vscode/

@@ -129,3 +129,35 @@ for (const end of ['stop','replace','dispose']) test('only the active text recor
   assert.equal(pending(),false);
   if (end !== 'dispose') assert.equal(x.updates(),2);
 });
+
+for (const order of ['native first', 'wispr first', 'settings delayed']) {
+  test('both frontends start only once with ' + order, async t => {
+    const x = setup(t, 'thinking');
+    const source = fs.readFileSync(path.join(__dirname, '../../wispr-flow/src/main.js'), 'utf8');
+    const activate = x.w.eval(source.replace('export async function activate', 'async function activate') + '\nactivate');
+    let release, starts = 0;
+    const settings = new Promise(resolve => { release = resolve; });
+    const load = () => activate({
+      registerSettings: () => ({dispose() {}}),
+      registerSubmissionInterceptor: () => () => {},
+      refreshSubmissions() {},
+      async call(name) {
+        if (name === 'get-settings') return settings;
+        if (name === 'start') { starts++; return {token:'fixture'}; }
+        throw Error(name);
+      }
+    });
+    if (order === 'native first') { x.start(); await x.tick(1); }
+    const loading = load();
+    if (order === 'settings delayed') { x.start(); await x.tick(1); }
+    release({autoWispr:true});
+    const dispose = await loading;
+    if (order === 'wispr first') x.start();
+    const expected = order === 'wispr first' ? 0 : 1;
+    await x.tick(expected);
+    await x.tick(expected);
+    assert.equal(starts, 1 - expected);
+    dispose();
+    await x.tick(expected);
+  });
+}

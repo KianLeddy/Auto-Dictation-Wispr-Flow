@@ -1,3 +1,5 @@
+// Both standalone plugins claim the mounted question before starting a recorder.
+const autoOwner = Symbol.for('learnharness-dictation.auto-owner.v1');
 const dockSelector = '[data-testid="question-dock"]';
 const fieldSelector = 'form [data-testid="answer-field"], form [data-testid="thinking-field"]';
 const toggleSelector = 'button[data-testid="dictation-toggle"]';
@@ -54,7 +56,7 @@ export function activate(ctx) {
     const docks = document.querySelectorAll(dockSelector);
     if (!docks.length || (docks.length === 1 && handled.has(docks[0]))) return null;
     const dock = singleVisible(dockSelector);
-    if (!dock || handled.has(dock)) return null;
+    if (!dock || dock[autoOwner] || handled.has(dock)) return null;
     const field = dock.querySelector(fieldSelector);
     const editor = field?.querySelector('[contenteditable="true"], textarea');
     // A draft, existing recorder or competing plugin consumes this question,
@@ -99,6 +101,7 @@ export function activate(ctx) {
       handled.add(dock);
       cancel();
       // LearnHarness already routes speech to the question without focus.
+      dock[autoOwner] = 'native';
       owner = textMode ? editor : null;
       button.click();
     }, 350);

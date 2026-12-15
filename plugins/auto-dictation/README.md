@@ -15,6 +15,6 @@ Before installing for everyday use, check the following in an isolated LearnHarn
 - Confirm both answer and thinking questions receive speech. Test Submit and Enter with a delayed final transcript.
 - Stop manually, scroll away and back, switch windows and reopen a saved draft. Check for unexpected restarts.
 - Check missing recorder configuration, permission denial and a failed transcription.
-- Check both plugin load orders. The Wispr guard depends on visible DOM state and cannot guarantee exclusion during delayed startup. A fully remounted question can also appear new.
+- Repeat both plugin load orders in the desktop app. Both plugins mark the mounted question before starting, so a late arrival skips its automatic start. The mark is local to that element. A full remount or another window can appear new. Keep only one plugin enabled for everyday use.
 
 LearnHarness can change the button labels, question markup or keyboard events. Recheck these on upgrades.

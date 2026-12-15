@@ -1,3 +1,5 @@
+// Both standalone plugins claim the mounted question before starting a recorder.
+const autoOwner = Symbol.for('learnharness-dictation.auto-owner.v1');
 const dictationButton = 'button[data-testid="dictation-toggle"]';
 const editorSelector = 'textarea, [contenteditable="true"], input[type="text"]';
 
@@ -282,6 +284,7 @@ function attachQuestions(ctx, report, auto, recoveryKey) {
       report('Stop LearnHarness dictation first.');
       return;
     }
+    q.dock[autoOwner] = 'wispr';
     q.resume = false;
     q.key = null;
     q.initial = read(q);
@@ -499,7 +502,7 @@ function attachQuestions(ctx, report, auto, recoveryKey) {
       if (disposed || current !== q || !q.pending || !eligible(q)) return;
       seen.add(q.dock);
       q.pending = false;
-      if (auto && !normal(q.editor.textContent)) start(q, true);
+      if (auto && !q.dock[autoOwner] && !normal(q.editor.textContent)) start(q, true);
     }, 150);
   }
 

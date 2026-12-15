@@ -5,7 +5,7 @@ Two independent plugins for LearnHarness, developed in one repository.
 | Plugin | Purpose | Status |
 | --- | --- | --- |
 | [Wispr Flow](plugins/wispr-flow/README.md) | Dictate with Wispr Flow and optionally start recording automatically on questions. | Windows development build 1.2.10 |
-| [Auto Dictation](plugins/auto-dictation/README.md) | Automatically start the recorder configured in LearnHarness. | Isolated prototype 0.1.0 |
+| [Auto Dictation](plugins/auto-dictation/README.md) | Automatically start the recorder configured in LearnHarness. | Development build 0.1.0 |
 
 Wispr Flow includes its own automation. You only need that plugin to use Wispr.
 

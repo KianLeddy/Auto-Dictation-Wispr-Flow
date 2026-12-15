@@ -1,6 +1,6 @@
 # Auto Dictation 0.1.0
 
-Isolated prototype for LearnHarness 0.9.0. **Enabling this plugin opts into automatic microphone starts**, including on an empty question restored at startup. Use a test profile with a configured recorder and disable Wispr Flow first.
+Development build for LearnHarness 0.9.0. **Enabling this plugin opts into automatic microphone starts**, including on an empty question restored at startup. Use a test profile with a configured recorder and disable Wispr Flow first.
 
 The plugin waits 350 ms before clicking Start dictation. It focuses free-text answers and leaves multiple-choice navigation alone. For a free-text recording it started, the plugin signals pending input so Enter and Submit can finish the recording before any text appears. LearnHarness still checks that the final answer contains text or images. LearnHarness owns recording, transcription, cancellation and submission. This plugin has no backend and reads no Wispr files.
 

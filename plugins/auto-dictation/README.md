@@ -1,7 +1,20 @@
-# Auto Dictation
+# Auto Dictation 0.1.0
 
-Planned standalone LearnHarness plugin. No installable build yet.
+Isolated prototype for LearnHarness 0.9.0. **Enabling this plugin opts into automatic microphone starts**, including on an empty question restored at startup. Use a test profile with a configured recorder and disable Wispr Flow first.
 
-Start the configured LearnHarness recorder once when an eligible empty question becomes active. Preserve drafts and manual stops. Leave transcription and submission to LearnHarness. Require no Wispr installation or history access.
+The plugin focuses the answer or thinking editor and clicks the visible Start dictation button after 350 ms of stable eligibility. LearnHarness owns recording, transcription, cancellation and submission. This plugin has no backend and reads no Wispr files.
 
-Before release, verify that enabling both plugins cannot start two recordings.
+It attempts one start per mounted question. A draft, manual action, active recording or detected Wispr controls suppress automation for that question. Unfocused windows, hidden questions, modal dialogs and disabled buttons defer starting. A failed automatic start requires manual intervention.
+
+## Verification
+
+Run `npm.cmd run test:auto` from the repository root. The build in `plugins/auto-dictation/dist/` contains the manifest and frontend. Tests simulate the LearnHarness interface without accessing a microphone.
+
+Before installing for everyday use, check the following in an isolated LearnHarness session.
+
+- Confirm both answer and thinking questions receive speech. Test Submit and Enter with a delayed final transcript.
+- Stop manually, scroll away and back, switch windows and reopen a saved draft. Check for unexpected restarts.
+- Check missing recorder configuration, permission denial and a failed transcription.
+- Check both plugin load orders. The Wispr guard depends on visible DOM state and cannot guarantee exclusion during delayed startup. A fully remounted question can also appear new.
+
+LearnHarness can change the button labels, question markup or keyboard events. Recheck these on upgrades.

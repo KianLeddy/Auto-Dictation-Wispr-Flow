@@ -3,9 +3,13 @@
   "version": "1.2.10",
   "private": true,
   "scripts": {
-    "build": "node plugins/wispr-flow/build.cjs",
+    "build": "node plugins/wispr-flow/build.cjs && npm run build:auto",
     "pretest": "npm run build",
-    "test": "node --test --test-reporter=tap plugins/wispr-flow/tests/test.cjs plugins/wispr-flow/tests/backend-test.cjs"
+    "test": "node --test --test-reporter=tap plugins/wispr-flow/tests/test.cjs plugins/wispr-flow/tests/backend-test.cjs plugins/auto-dictation/tests/auto.cjs",
+    "build:auto": "node plugins/auto-dictation/build.cjs",
+    "test:auto": "npm run build:auto && node --test plugins/auto-dictation/tests/auto.cjs"
   },
-  "devDependencies": { "jsdom": "26.1.0" }
+  "devDependencies": {
+    "jsdom": "26.1.0"
+  }
 }

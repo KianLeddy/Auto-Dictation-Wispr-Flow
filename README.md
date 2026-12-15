@@ -5,7 +5,7 @@ Two independent plugins for LearnHarness, developed in one repository.
 | Plugin | Purpose | Status |
 | --- | --- | --- |
 | [Wispr Flow](plugins/wispr-flow/README.md) | Dictate with Wispr Flow and optionally start recording automatically on questions. | Windows development build 1.2.10 |
-| [Auto Dictation](plugins/auto-dictation/README.md) | Automatically start the recorder configured in LearnHarness. | Planned |
+| [Auto Dictation](plugins/auto-dictation/README.md) | Automatically start the recorder configured in LearnHarness. | Isolated prototype 0.1.0 |
 
 Wispr Flow includes its own automation. You only need that plugin to use Wispr.
 
@@ -18,6 +18,6 @@ npm.cmd ci --ignore-scripts
 npm.cmd test
 ~~~
 
-The test command builds Wispr Flow into `plugins/wispr-flow/dist/` and runs its isolated tests. Use `npm.cmd run build` for the build alone. Neither command changes your LearnHarness installation.
+The test command builds both plugins in their own `dist/` directories and runs both isolated suites. Use `npm.cmd run test:auto` for Auto Dictation alone. Use `npm.cmd run build` for the build alone. Neither command changes your LearnHarness installation.
 
 Read the [roadmap](docs/ROADMAP.md) and [release checklist](docs/BACKLOG.md) before distributing builds.

@@ -1,0 +1,94 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { JSDOM } = require('jsdom');
+const fs = require('node:fs');
+const path = require('node:path');
+const code = fs.readFileSync(path.join(__dirname, '../dist/main.js'), 'utf8');
+function setup(t, kind = 'thinking') {
+  const dom = new JSDOM('<body><button data-testid="dictation-toggle" aria-label="Start dictation"></button></body>',
+    { runScripts: 'outside-only', pretendToBeVisual: true });
+  const w = dom.window, d = w.document, button = d.querySelector('button');
+  const clock = new Map(), starts = [];
+  let id = 0, focused = true;
+  w.setTimeout = fn => { clock.set(++id, fn); return id; };
+  w.clearTimeout = key => clock.delete(key);
+  w.HTMLElement.prototype.getClientRects = () => [1];
+  d.hasFocus = () => focused;
+  function question() {
+    const dock = d.createElement('div');
+    dock.dataset.testid = 'question-dock';
+    dock.innerHTML = '<form><div data-testid="' + kind + '-field"><div tabindex="0" contenteditable="true"></div><button type="submit">Submit</button></div></form>';
+    d.body.append(dock);
+    return dock;
+  }
+  const dock = question(), editor = dock.querySelector('[contenteditable]');
+  button.onclick = () => starts.push(d.activeElement);
+  const controller = new w.AbortController();
+  const activate = w.eval(code.replace('export function activate','function activate') + '\nactivate');
+  const start = () => activate({ signal: controller.signal });
+  async function tick(expected) {
+    await Promise.resolve();
+    for (const [key, fn] of [...clock]) if (clock.delete(key)) fn();
+    await Promise.resolve();
+    assert.equal(starts.length, expected);
+    if (expected) assert.ok(starts.every(el => el.matches('[contenteditable]')));
+  }
+  t.after(() => { controller.abort(); w.close(); });
+  return { w, d, dock, editor, button, start, tick, question, controller,
+    focus(value) { focused = value; w.dispatchEvent(new w.Event(value ? 'focus' : 'blur')); } };
+}
+for (const kind of ['answer','thinking']) test(kind + ' starts once, then allows a new question', async t => {
+  const {start,tick,dock,question,focus,button} = setup(t,kind);
+  start(); await tick(1);
+  button.setAttribute('aria-label','Stop dictation'); await tick(1);
+  button.setAttribute('aria-label','Start dictation'); focus(false); focus(true);
+  dock.className = 'invisible h-0 overflow-hidden'; await tick(1);
+  dock.className = ''; await tick(1);
+  dock.remove(); question(); await tick(2);
+});
+for (const [name,change] of Object.entries({
+  'draft': x => x.editor.textContent = 'typed',
+  'active recording': x => x.button.setAttribute('aria-label','Stop dictation'),
+  'Wispr controls': x => x.dock.dataset.wisprControls = '',
+  'error': x => x.button.setAttribute('aria-label','Dictation failed: setup'),
+  'disabled': x => x.button.disabled = true,
+  'read-only': x => x.editor.setAttribute('readonly',''),
+  'hidden': x => x.dock.hidden = true,
+  'another question': x => x.question(),
+  'ambiguous buttons': x => x.d.body.append(x.button.cloneNode()),
+  'settings dialog': x => x.d.body.appendChild(x.d.createElement('dialog')).setAttribute('open',''),
+  'another editor': x => { const input=x.d.createElement('input'); x.d.body.append(input); input.focus(); },
+  'manual shortcut': x => x.w.dispatchEvent(new x.w.Event('lh:kbd-toggle-dictation')),
+  'Escape': x => x.d.dispatchEvent(new x.w.KeyboardEvent('keydown',{key:'Escape'})),
+  'Enter': x => x.editor.dispatchEvent(new x.w.KeyboardEvent('keydown',{key:'Enter',bubbles:true})),
+  'submit': x => assert.ok(x.editor.closest('form').dispatchEvent(new x.w.Event('submit',{cancelable:true,bubbles:true}))),
+  'abort': x => x.controller.abort(),
+  'type and delete': x => x.editor.dispatchEvent(new x.w.Event('input',{bubbles:true})),
+  'focus side effect': x => x.editor.onfocus = () => x.button.disabled = true
+})) test('pending start respects ' + name, async t => {
+  const x = setup(t); x.start(); change(x); await x.tick(0); await x.tick(0);
+});
+test('blur delays start until focus returns', async t => {
+  const x=setup(t); x.start(); x.focus(false); await x.tick(0); x.focus(true); await x.tick(1);
+});
+test('manual click prevents automatic retry', async t => {
+  const x=setup(t); x.start(); x.editor.focus(); x.button.click(); await x.tick(1); await x.tick(1);
+});
+test('clearing an existing draft does not restart', async t => {
+  const x=setup(t); x.editor.textContent='draft'; x.start(); x.editor.textContent=''; await x.tick(0);
+});
+test('dispose cancels and removes listeners', async t => {
+  const x=setup(t); x.start()(); x.focus(true); x.dock.remove(); x.question(); await x.tick(0);
+});
+test('moving focus from a choice button starts on the first delay', async t => {
+  const x=setup(t); const choice=x.d.createElement('button'); x.dock.append(choice);
+  choice.focus(); x.start(); await x.tick(1);
+});
+test('removing Wispr controls never starts mid-question', async t => {
+  const x=setup(t); x.dock.dataset.wisprControls=''; x.start();
+  delete x.dock.dataset.wisprControls; await x.tick(0);
+});
+test('a late arriving button is usable', async t => {
+  const x=setup(t); x.button.remove(); x.start(); await x.tick(0);
+  x.d.body.append(x.button); await x.tick(1);
+});

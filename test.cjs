@@ -19,7 +19,8 @@ async function fixture(t, mode = 'answer', result = 'match', settingsApi) {
   const overrides = {};
   let hook;
   const controller = new AbortController();
-  const guard = input => hook.intercept(input, { signal: controller.signal });
+  const accepted = [];
+  const guard = input => hook.intercept(input, { signal: controller.signal, onAccepted: fn => accepted.push(fn) });
   const deliveries = [];
   let active = false;
   let uncertain = false;
@@ -47,7 +48,9 @@ async function fixture(t, mode = 'answer', result = 'match', settingsApi) {
   // jsdom cannot deliver OS-trusted paste. Substitute only the trust flag in this harness.
   const activate = w.eval(code.replace('export async function activate', 'async function activate')
     .replace('!event.isTrusted || !q.editor.contains', 'false || !q.editor.contains')
-    .replace('Date.now() + 12000', 'Date.now() + 450') + '\nactivate');
+    .replace('Date.now() + 30000', 'Date.now() + 450')
+    .replace('const pasteGraceMs = 1500', 'const pasteGraceMs = 120')
+    .replaceAll('Date.now() + 350', 'Date.now() + 60') + '\nactivate');
   let schema;
   const dispose = await activate({
     registerSettings(value) {
@@ -86,7 +89,7 @@ async function fixture(t, mode = 'answer', result = 'match', settingsApi) {
     editor().dispatchEvent(event);
     editor().textContent += 'My spoken answer ';
   }
-  return { setting: () => schema.rows[0], overrides, w, d, question, calls, controls, submit, paste, editor, count: () => deliveries.length, deliveries, controller,
+  return { accepted, setting: () => schema.rows[0], overrides, w, d, question, calls, controls, submit, paste, editor, count: () => deliveries.length, deliveries, controller,
     guard, setActive(value) { active = value; }, setUncertain(value) { uncertain = value; },
     setSnapshot(value) { snapshot = value; } };
 }
@@ -247,7 +250,7 @@ for (const scenario of ['mismatch', 'cancel', 'missing', 'changed', 'blur', 'rev
     else f.editor().dispatchEvent(new f.w.KeyboardEvent('keydown', { key:'Enter', bubbles:true, cancelable:true }));
     if (scenario === 'abort') f.controller.abort();
     if (scenario === 'changed') f.question();
-    if (scenario === 'blur') f.w.dispatchEvent(new f.w.Event('blur'));
+    if (scenario === 'blur') { f.d.hasFocus = () => false; f.w.dispatchEvent(new f.w.Event('blur')); }
     if (scenario !== 'missing') f.paste();
     if (scenario === 'overwritten') f.editor().textContent = 'Unexpected edit My spoken answer ';
     await wait(600);
@@ -346,7 +349,7 @@ test('24 successive questions with repeated submits and DOM changes', async t =>
 });
 
 for (const mode of ['answer','thinking']) {
-  for (const scenario of ['auto','manual','manual during stop','dismissed','superseded','wrong transcript']) {
+  for (const scenario of ['auto','manual','manual during stop','dismissed','superseded','wrong transcript','history only','blocked once','uncertain delivery','manual on retry']) {
     test('integrated ' + mode + ' / ' + scenario, async t => {
       const f = await fixture(t,mode);
       const tmp = fs.mkdtempSync(path.join(require('node:os').tmpdir(),'wispr-integrated-'));
@@ -361,14 +364,22 @@ for (const mode of ['answer','thinking']) {
         const dismissed = scenario === 'dismissed';
         db.prepare('UPDATE History SET status=?,duration=2,pastedText=? WHERE rowid=1')
           .run(dismissed?'dismissed':'formatted',dismissed?null:scenario==='wrong transcript'?'Other words':'My spoken answer');
-        if (!dismissed) f.paste();
+        if (scenario === 'history only') {
+          db.exec("UPDATE History SET formattedText=pastedText,pastedText=NULL");
+        } else if (!dismissed) f.paste();
         if (scenario === 'superseded') begin();
       }
       let toggles = 0;
       const fake = () => {};
       fake[require('node:util').promisify.custom] = async () => {
         if (++toggles === 1) begin();
-        else complete();
+        else if (toggles === 2 && ['blocked once','manual on retry'].includes(scenario)) {
+          if (scenario === 'manual on retry') complete();
+          throw Object.assign(Error('no keys sent'), {code:12});
+        } else {
+          complete();
+          if (scenario === 'uncertain delivery') throw Object.assign(Error('unknown'), {code:1});
+        }
       };
       const backend = {};
       const api = {};
@@ -388,8 +399,8 @@ for (const mode of ['answer','thinking']) {
       if (scenario==='manual during stop') {await wait(80); complete();}
       for(let i=0;i<140 && f.controls()[0].disabled;i++) await wait(20);
       assert.equal(f.controls()[0].disabled,false);
-      assert.equal(toggles,scenario.startsWith('manual')?1:2);
-      assert.equal(f.count(),Number(['auto','manual','manual during stop'].includes(scenario)));
+      assert.equal(toggles,scenario==='blocked once'?3:['manual','manual during stop'].includes(scenario)?1:2);
+      assert.equal(f.count(),Number(['auto','manual','manual during stop','blocked once','history only','uncertain delivery','manual on retry'].includes(scenario)));
       if(f.count()) assert.equal(f.deliveries[0][mode].text.trim(),'My spoken answer');
     });
   }
@@ -465,5 +476,329 @@ for (const scenario of ['focus','modal','draft','remount','escape','uncertain','
       assert.deepEqual(f.calls,['start','reset-recording','start']);
       assert.equal(f.controls()[1].hidden,false);
     }
+  });
+}
+
+for (const mode of ['answer','thinking']) {
+  for (const scenario of ['focus storm','late','conflict','retry stop','retry manual','no focus','draft recovery','review recovery','cancel retry']) {
+    test('recovery / '+mode+' / '+scenario, async t => {
+      const f=await fixture(t,mode);
+      const text='Recovered words';
+      const ready={ready:true,transcript:text,digests:[crypto.createHash('sha256').update(text).digest('hex')]};
+      let attempts=0, available=scenario!=='late';
+      f.overrides.result=()=>available?ready:{ready:false};
+      f.overrides.stop=()=>{
+        attempts++;
+        if (scenario==='retry stop' && attempts<=5 || scenario==='cancel retry') return {retry:true};
+        return {ok:true,manual:scenario==='retry manual'};
+      };
+      if(scenario==='draft recovery') f.editor().textContent='Typed prefix';
+      f.controls()[0].click();
+      await wait(20);
+      if (scenario==='review recovery') f.controls()[1].click();
+      else f.submit();
+      if (scenario==='cancel retry') f.editor().dispatchEvent(new f.w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+      if (scenario==='focus storm' || scenario==='no focus') {
+        for(let i=0;i<8;i++) {
+          f.d.hasFocus=()=>false;
+          f.w.dispatchEvent(new f.w.Event('blur'));
+          await wait(12);
+          f.d.hasFocus=()=>true;
+          f.w.dispatchEvent(new f.w.Event('focus'));
+        }
+        if(scenario==='no focus') f.d.hasFocus=()=>false;
+      }
+      if(scenario==='conflict') f.editor().textContent='My own edit';
+      await wait(650);
+      if(['late','retry stop','no focus'].includes(scenario)){
+        assert.equal(f.count(),0);
+        f.d.hasFocus=()=>true;
+        available=true;
+        f.submit();
+        await wait(350);
+      }
+      assert.equal(attempts,scenario==='retry stop'?6:1);
+      if(scenario==='cancel retry'||scenario==='conflict'||scenario==='review recovery'){
+        assert.equal(f.count(),0);
+        if(scenario==='conflict'){
+          assert.equal(f.editor().textContent,'My own edit');
+          assert.equal(f.d.querySelector('[data-wispr-controls] textarea').value,text);
+        }
+        if(scenario==='review recovery') assert.equal(f.editor().textContent,text);
+      }else{
+        assert.equal(f.count(),1);
+        assert.equal(f.deliveries[0][mode].text,(scenario==='draft recovery'?'Typed prefix ':'')+text);
+      }
+    });
+  }
+}
+
+test('reopening a bookmark requires explicit review and leaves new question untouched', async t => {
+  const f=await fixture(t,'answer','match',{'get-settings':()=>({recoveryKey:'older'})});
+  f.overrides['recover-recording']=({key})=>({transcript:key==='older'?'Earlier speech':'Wrong'});
+  f.overrides['forget-recording']=()=>({ok:true});
+  f.editor().textContent='Current draft';
+  assert.deepEqual(f.calls,[]);
+  f.controls()[3].click();
+  await wait(15);
+  assert.equal(f.d.querySelector('[data-wispr-controls] textarea').value,'Earlier speech');
+  assert.equal(f.editor().textContent,'Current draft');
+  assert.equal(f.count(),0);
+  f.controls()[4].click();
+  assert.equal(f.controls()[3].hidden,true);
+  assert.equal(f.d.querySelector('[data-wispr-controls] textarea').value,'');
+});
+
+test('bookmark stays available until the host accepts the answer', async t => {
+  const f=await fixture(t);
+  f.overrides.stop=()=>({ok:true,key:'current'});
+  f.overrides['forget-recording']=()=>({ok:true});
+  f.controls()[0].click();
+  await wait(10);
+  f.submit();
+  f.paste();
+  await wait(270);
+  assert.equal(f.count(),1);
+  assert.equal(f.controls()[3].hidden,false);
+  assert.equal(f.accepted.length,1);
+  f.accepted[0]();
+  assert.equal(f.controls()[3].hidden,true);
+  assert.equal(f.calls.at(-1),'forget-recording');
+});
+
+for (const mode of ['answer','thinking']) {
+  for (const stage of ['starting','listening','waiting','closed']) {
+    test('scroll collapse / '+mode+' / '+stage, async t => {
+      const f=await fixture(t,mode);
+      const dock=f.d.querySelector('[data-testid="question-dock"]');
+      const wrapper=f.d.createElement('div');
+      dock.before(wrapper);
+      wrapper.append(dock);
+      const collapse=()=>{
+        wrapper.className='invisible h-0 overflow-hidden';
+        wrapper.style.visibility='hidden';
+      };
+      const expand=()=>{
+        wrapper.className='dock-variant';
+        wrapper.style.visibility='visible';
+      };
+      const late=Promise.withResolvers();
+      if(stage==='starting') f.overrides.start=()=>late.promise;
+      f.controls()[0].click();
+      await wait(35);
+      if(stage==='waiting') { f.submit(); f.paste(); }
+      collapse();
+      await wait(55);
+      if(stage==='starting') late.resolve({token:'owned'});
+      await wait(stage==='waiting'?140:30);
+      assert.equal(f.count(),0);
+      if(stage==='closed'){
+        f.question();
+        await wait(70);
+        assert.equal(f.controls()[0].getAttribute('aria-pressed'),'false');
+        assert.deepEqual(f.calls,['start']);
+        return;
+      }
+      expand();
+      await wait(55);
+      assert.equal(f.controls()[0].getAttribute('aria-pressed'),'true');
+      if(stage!=='waiting'){
+        assert.equal(f.controls()[1].hidden,false);
+        collapse();
+        await wait(45);
+        expand();
+        await wait(45);
+        f.submit();
+        f.paste();
+      }
+      await wait(280);
+      assert.equal(f.count(),1);
+      assert.equal(f.deliveries[0][mode].text.trim(),'My spoken answer');
+      for(const name of ['start','stop']) assert.equal(f.calls.filter(c=>c===name).length,1);
+    });
+  }
+}
+
+for(const scenario of ['silent selection','silent typed','empty text','possible speech','late words']) {
+  test('zero words / '+scenario, async t=>{
+    const mode=['silent typed','empty text'].includes(scenario)?'answer':'thinking';
+    const f=await fixture(t,mode);
+    if(scenario==='silent typed') f.editor().textContent='Typed answer';
+    f.controls()[0].click();
+    await wait(25);
+    let polls=0;
+    f.overrides.result=()=>{
+      if(scenario==='late words' && ++polls===2) {
+        f.paste();
+        return {ready:true,digests:[crypto.createHash('sha256').update('My spoken answer').digest('hex')]};
+      }
+      return scenario==='late words' ? {ready:false} : {empty:true,silent:scenario!=='possible speech'};
+    };
+    f.submit();
+    if(scenario==='late words') await wait(230);
+    await wait(260);
+    if(scenario==='possible speech'){
+      assert.equal(f.count(),0);
+      f.submit();
+      await wait(30);
+    }
+    assert.equal(f.count(),scenario==='empty text'?0:1);
+    assert.equal(f.calls.filter(n=>n==='stop').length,1);
+    if(scenario==='empty text') assert.equal(f.d.querySelector('button[type=submit]').disabled,true);
+    if(scenario==='late words') assert.equal(f.deliveries[0].thinking.text.trim(),'My spoken answer');
+    if(scenario==='silent typed') assert.equal(f.deliveries[0].answer.text,'Typed answer');
+  });
+}
+for (const mode of ['answer','thinking']) {
+  for (const scenario of ['late insertion','no event','prefix','edited','wrong words','wrong prefix','edited while waiting','dismissed']) {
+    test('manual verification / '+mode+' / '+scenario, async t => {
+      const f=await fixture(t,mode,'manual');
+      const prefix=['prefix','wrong prefix'].includes(scenario)?'Typed first. ':'';
+      f.editor().textContent=prefix;
+      f.controls()[0].click();
+      await wait(15);
+      f.overrides.result=()=>scenario==='dismissed'?{cancelled:true}:{
+        ready:true, transcript:'My spoken answer ',
+        digests:[crypto.createHash('sha256').update('My spoken answer').digest('hex')]
+      };
+      if(['late insertion','edited'].includes(scenario)){
+        const e=new f.w.Event('paste',{bubbles:true});
+        Object.defineProperty(e,'clipboardData',{value:{getData:()=> 'My spoken answer '}});
+        f.editor().dispatchEvent(e);
+        await Promise.resolve(); // browser may run microtasks before target paste handling
+      }
+      f.editor().textContent=(scenario==='wrong prefix'?'Replaced. ':prefix)+
+        (scenario==='wrong words'?'Other words':'My spoken answer');
+      if(scenario==='edited'){
+        await wait(15);
+        f.editor().textContent='My deliberate edit';
+      }
+      f.submit();
+      if(scenario==='edited while waiting') f.editor().textContent='New edit';
+      await wait(250);
+      const allowed=['late insertion','no event','prefix','edited'].includes(scenario);
+      assert.equal(f.count(),Number(allowed));
+      if(allowed) assert.equal(f.deliveries[0][mode].text,f.editor().textContent);
+      assert.deepEqual(f.calls,['start','stop','result']);
+    });
+  }
+}
+
+for (const scenario of [
+  'typing only','typed before start','typed while listening','typed then silence',
+  'typed then uncertain silence','edited after paste','typed after Submit',
+  'typed during processing','manual paste with prefix','manual exact without event',
+  'missing paste','manual missing paste','typed after review','math and line breaks',
+  'deleted before Submit','multiple edits','selection and confidence','Shift Enter',
+  'no trailing space','edited while idle check pending'
+]) {
+  test('Thinking typing / '+scenario, async t=>{
+    const manual=scenario.startsWith('manual')||scenario==='edited after paste';
+    const f=await fixture(t,'thinking',manual?'manual':'match');
+    const box=f.editor();
+    const speech='My spoken answer ';
+    const prefix='I chose C because ';
+    function type(text,replace=false) {
+      const inputType=replace?'insertReplacementText':'insertText';
+      const event=name=>new f.w.InputEvent(name,{bubbles:true,cancelable:name==='beforeinput',inputType,data:text});
+      if(box.dispatchEvent(event('beforeinput'))){
+        box.textContent=(replace?'':box.textContent)+text;
+        box.dispatchEvent(event('input'));
+      }
+    }
+    const expectSent=text=>{
+      assert.equal(f.count(),1);
+      assert.equal(f.deliveries[0].thinking.text,text);
+    };
+    if(scenario==='typing only'||scenario==='edited while idle check pending'){
+      type(prefix);
+      f.submit();
+      if(scenario==='edited while idle check pending') type('late correction');
+      await wait(25);
+      // LearnHarness saves post-click edits separately from the outgoing snapshot.
+      expectSent(prefix);
+      if(scenario==='edited while idle check pending') assert.equal(box.textContent,prefix+'late correction');
+      assert.deepEqual(f.calls,[]);
+      return;
+    }
+    if(scenario==='typed before start') type(prefix);
+    f.controls()[0].click();
+    await wait(20);
+    if(scenario==='Shift Enter'){
+      box.dispatchEvent(new f.w.KeyboardEvent('keydown',{key:'Enter',shiftKey:true,bubbles:true}));
+      assert.deepEqual(f.calls,['start']);
+      assert.equal(f.count(),0);
+      return;
+    }
+    if(scenario!=='typed before start'&&scenario!=='manual exact without event') type(prefix);
+    if(scenario==='math and line breaks') type('x\u00b2 + y\u00b2 = 1\n\u03bb > 0\n');
+    if(scenario==='no trailing space') type('My reason.',true);
+    if(scenario==='deleted before Submit') type('',true);
+    if(scenario==='multiple edits'){
+      type('Wrong',true);
+      type('Updated reason: ',true);
+    }
+    const before=box.textContent;
+    if(scenario.includes('silence')) {
+      f.overrides.result=()=>({empty:true,silent:scenario==='typed then silence'});
+      f.submit();
+      await wait(245);
+      if(scenario.includes('uncertain')){
+        assert.equal(f.count(),0);
+        f.submit();
+        await wait(20);
+      }
+      expectSent(before);
+      return;
+    }
+    if(scenario==='selection and confidence'){
+      const answer=Object.freeze({values:['C'],confidence:90});
+      const request=f.guard(Object.freeze({type:'answer',answer,thinking:Object.freeze({text:before})}));
+      f.paste();
+      const output=await request;
+      assert.equal(output.answer,answer);
+      assert.equal(output.thinking.text,before+speech);
+      return;
+    }
+    if(scenario.includes('missing paste')||scenario==='manual exact without event'){
+      f.overrides.result=()=>({ready:true,transcript:speech,digests:[crypto.createHash('sha256').update(speech.trim()).digest('hex')]});
+      if(scenario==='manual exact without event') type(speech);
+      f.submit();
+      await wait(365);
+      if(scenario==='manual missing paste'){
+        assert.equal(f.count(),0);
+        assert.equal(box.textContent,before);
+        assert.equal(f.d.querySelector('[data-wispr-controls] textarea').value,speech);
+      }else expectSent(before+(manual?speech:speech.trim()));
+      return;
+    }
+    if(manual){
+      f.paste();
+      await wait(25);
+      if(scenario==='edited after paste') type('Edited conclusion.');
+      f.submit();
+      await wait(245);
+      expectSent(before+speech+(scenario==='edited after paste'?'Edited conclusion.':''));
+      return;
+    }
+    if(scenario==='typed after review') f.controls()[1].click();
+    else f.submit();
+    if(scenario==='typed after Submit') type('Late change. ');
+    f.paste();
+    if(scenario==='typed during processing') type('More text.');
+    await wait(245);
+    if(['typed after Submit','typed during processing','typed after review'].includes(scenario)){
+      assert.equal(f.count(),0);
+      assert.equal(box.textContent,before+(scenario==='typed after Submit'?'Late change. ':'')+speech+(scenario==='typed during processing'?'More text.':''));
+      if(scenario==='typed after review') type('Reviewed.');
+      f.submit();
+      await wait(20);
+      expectSent(box.textContent);
+    }else if(scenario==='no trailing space'){
+      // Preserve exact text from the editor. Automatic word spacing is an open UX issue.
+      assert.equal(box.textContent,before+speech);
+      expectSent(box.textContent);
+    }else expectSent(before+speech);
+    assert.equal(f.calls.filter(c=>c==='stop').length,1);
   });
 }

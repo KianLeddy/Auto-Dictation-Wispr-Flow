@@ -52,10 +52,10 @@ internal static class WindowsShortcut
         return input;
     }
 
-    private static int Fail(string message)
+    private static int Fail(string message, int code = 1)
     {
         Console.Error.WriteLine(message);
-        return 1;
+        return code;
     }
 
     public static int Main(string[] args)
@@ -76,17 +76,17 @@ internal static class WindowsShortcut
             IntPtr window = GetForegroundWindow();
             GetWindowThreadProcessId(window, out pid);
             if (pid == 0 || !String.Equals(Process.GetProcessById((int)pid).ProcessName, "LearnHarness", StringComparison.OrdinalIgnoreCase))
-                return Fail("Focus the LearnHarness window, then try again.");
+                return Fail("Focus the LearnHarness window, then try again.", 12);
 
             // Do not release a key the user is physically holding.
             foreach (int vk in new int[] { 0x10, 0x11, 0x12, 0x5B, 0x5C, 0x20 })
                 if ((GetAsyncKeyState(vk) & 0x8000) != 0)
-                    return Fail("Release the modifier keys and space bar, then click again.");
+                    return Fail("Release the modifier keys and space bar, then click again.", 12);
 
             if (checkOnly) return 0;
             Input[] chord = { Key(0xA2, false), Key(0x5B, false), Key(0x20, false),
                               Key(0x20, true), Key(0x5B, true), Key(0xA2, true) };
-            if (GetForegroundWindow() != window) return Fail("LearnHarness lost focus. Try again.");
+            if (GetForegroundWindow() != window) return Fail("LearnHarness lost focus. Try again.", 12);
             if (SendInput((uint)chord.Length, chord, size) != chord.Length)
                 return Fail("Windows did not deliver the Wispr shortcut.");
             return 0;

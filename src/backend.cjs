@@ -24,7 +24,7 @@ function recording(row) {
     return row && row.status === null && row.duration === null;
 }
 
-async function shortcut() {
+async function shortcut(stopping = false) {
     if (process.platform !== "win32") throw new Error("Wispr requires Windows.");
     const config = JSON.parse(fs.readFileSync(path.join(process.env.APPDATA, "Wispr Flow", "config.json"), "utf8"));
     if (config.prefs?.user?.shortcuts?.["162+32+91"] !== "popo") {
@@ -33,17 +33,57 @@ async function shortcut() {
     try {
         await run(path.join(__dirname, "assets", "WindowsShortcut.exe"), ["--toggle"], { windowsHide: true, timeout: 4000 });
     } catch (error) {
+        // Exit 12 is reserved for foreground/key checks BEFORE SendInput.
+        if (stopping && error.code === 12) return { retry: true };
+        if (stopping) return { uncertain: true };
         throw new Error(error.stderr?.trim() || "Windows could not send the Wispr shortcut.");
     }
 }
 
 exports.activate = (ctx) => {
+    // A recovery bookmark contains no audio, transcript, draft or credentials.
+    // Only an explicit review request can read it, never the submission path.
+    const marker = ctx.dataDirectory && path.join(ctx.dataDirectory, "pending-recording.json");
+    function bookmark() {
+        if (!marker) return null;
+        try {
+            const entry = JSON.parse(fs.readFileSync(marker, "utf8"));
+            return Number.isSafeInteger(entry.id) && typeof entry.timestamp === "string" &&
+                typeof entry.key === "string" ? entry : null;
+        } catch { return null; }
+    }
+    function remember(current) {
+        if (!marker || current.key) return;
+        const temp = marker + "." + randomUUID();
+        try {
+            const entry = { id: current.id, timestamp: current.timestamp, key: randomUUID() };
+            fs.mkdirSync(ctx.dataDirectory, { recursive: true });
+            fs.writeFileSync(temp, JSON.stringify(entry), { flag: "wx" });
+            fs.renameSync(temp, marker);
+            current.key = entry.key;
+        } catch {
+            // A read-only data directory must not prevent stopping the microphone.
+            try { fs.rmSync(temp, { force: true }); } catch {}
+        }
+    }
+    ctx.handle("forget-recording", ({ key }) => {
+        if (key && bookmark()?.key === key) fs.rmSync(marker, { force: true });
+        return { ok: true };
+    });
+    ctx.handle("recover-recording", ({ key }) => {
+        const saved = bookmark();
+        if (!saved || saved.key !== key) throw new Error("Recovery entry changed.");
+        const row = history("SELECT status, pastedText, formattedText FROM History WHERE rowid = ? AND timestamp = ?", saved.id, saved.timestamp);
+        if (!row || row.status === "dismissed") return { cancelled: true };
+        return emptyResult(row, saved) ?? { transcript: transcriptTexts(row).find(text => text?.trim()) || null };
+    });
     ctx.handle("get-settings", () => {
+        const recoveryKey = bookmark()?.key;
         try {
             const raw = fs.readFileSync(path.join(ctx.dataDirectory, "settings.json"), "utf8");
-            return { autoWispr: JSON.parse(raw)?.autoWispr === true };
+            return { recoveryKey, autoWispr: JSON.parse(raw)?.autoWispr === true };
         } catch (error) {
-            if (error.code === "ENOENT") return { autoWispr: false };
+            if (error.code === "ENOENT") return { recoveryKey, autoWispr: false };
             throw error;
         }
     });
@@ -120,26 +160,56 @@ exports.activate = (ctx) => {
     ctx.handle("stop", exclusive(async ({ token }) => {
         const current = check(token);
         if (current.stopped) throw new Error("Already stopped. Check the Flow Bar.");
+        remember(current);
         const remaining = 900 - (Date.now() - current.started);
         if (remaining > 0) await delay(remaining);
         const row = latest();
-        if (!sameRow(row, current) || Date.now() - current.started > 20 * 60000) {
+        if (!sameRow(row, current) || (recording(row) && Date.now() - current.started > 20 * 60000)) {
             throw new Error("Recording changed. Review your answer before submitting.");
         }
         // A second toggle after a manual stop would start a fresh recording.
         current.manual = !recording(row);
-        if (!current.manual) await shortcut();
+        if (!current.manual) {
+            const outcome = await shortcut(true);
+            if (outcome?.retry) return { ...outcome, key: current.key };
+            // Never toggle a second time when delivery is unknown.
+            if (outcome?.uncertain) {
+                current.stopped = true;
+                return { ...outcome, key: current.key };
+            }
+        }
         current.stopped = true;
-        return { ok: true, manual: current.manual };
+        return { ok: true, manual: current.manual, key: current.key };
     }));
+    // An empty raw result can be intermediate. Check completion metadata
+    // separately so older Wispr schemas still support normal transcription.
+    function emptyResult(row, reference) {
+        if (row.status !== "raw_transcript" && row.status !== "formatted") return null;
+        try {
+            const info = history(
+                "SELECT speechDuration, numWords, e2eLatency, duration, length(trim(asrText)) AS rawLength, " +
+                "length(trim(serverFinalizedText)) AS finalLength FROM History " +
+                "WHERE rowid = ? AND timestamp = ? AND status = ? AND trim(coalesce(pastedText,'')) = '' AND trim(coalesce(formattedText,'')) = ''",
+                reference.id, reference.timestamp, row.status);
+            if (info?.numWords === 0 && info.duration > 0 && info.e2eLatency > 0 &&
+                !info.rawLength && info.finalLength === 0) {
+                return { empty: true, silent: info.speechDuration === 0 };
+            }
+        } catch { /* Missing optional metadata cannot establish silence. */ }
+        return null;
+    }
+    function transcriptTexts(row) {
+        return [row.pastedText, row.status === "formatted" ? row.formattedText : null];
+    }
     ctx.handle("result", ({ token }) => {
         const current = check(token);
         if (!current.stopped) throw new Error("Stop the recording first.");
         const row = history("SELECT rowid AS id, timestamp, status, pastedText, formattedText FROM History ORDER BY rowid DESC LIMIT 1");
         if (!sameRow(row, current) || row.status === "dismissed") return { cancelled: true };
-        const texts = current.manual ? [row.pastedText, row.formattedText] : [row.pastedText];
+        const texts = transcriptTexts(row);
+        const transcript = texts.find(text => text?.trim());
         const digests = texts.filter(text => text?.trim()).map(text =>
             createHash("sha256").update(text.replace(/\r\n/g, "\n").trim()).digest("hex"));
-        return digests.length ? { ready: true, digests } : { ready: false };
+        return digests.length ? { ready: true, digests, transcript } : emptyResult(row, current) ?? { ready: false };
     });
 };

@@ -30,9 +30,11 @@ export async function activate(ctx) {
   let notice = null;
   let timer;
   let enabled = true;
-  let preference = false;
+  let preference = false, recoveryKey;
   try {
-    preference = (await ctx.call('get-settings', {})).autoWispr === true;
+    const settings = await ctx.call('get-settings', {});
+    preference = settings.autoWispr === true;
+    recoveryKey = settings.recoveryKey;
   } catch {
     report('Could not load Auto Wispr. Automatic recording is off.');
   }
@@ -50,7 +52,7 @@ export async function activate(ctx) {
     },
   }] });
   const settings = ctx.registerSettings(schema());
-  const questions = attachQuestions(ctx, report, preference);
+  const questions = attachQuestions(ctx, report, preference, recoveryKey);
   function report(message) {
     if (!enabled) return;
     clearTimeout(timer);
@@ -113,7 +115,7 @@ async function fingerprint(text) {
   return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
-function attachQuestions(ctx, report, auto) {
+function attachQuestions(ctx, report, auto, recoveryKey) {
   let current = null;
   let disposed = false;
   let pendingScan, pendingStart;
@@ -186,10 +188,42 @@ function attachQuestions(ctx, report, auto) {
   });
   const status = document.createElement('span');
   status.setAttribute('role', 'status');
-  controls.append(status);
+  const saved = document.createElement('textarea');
+  saved.readOnly = true;
+  saved.setAttribute('aria-label', 'Recovered speech for review');
+  saved.style.width = '100%';
+  controls.append(status, saved);
+  const recover = button('Review last unsent transcript', async () => {
+    const key = recoveryKey;
+    const q = current;
+    if (!key || !q) return;
+    try {
+      const result = await ctx.call('recover-recording', { key });
+      if (disposed || current !== q || key !== recoveryKey) return;
+      if (!result.transcript) {
+        if (result.empty) return report('Wispr returned no words. Try Retry in Wispr History if you spoke.');
+        report(result.cancelled ? 'Recording unavailable in Wispr history.' : 'Transcript not ready. Check the Flow Bar.');
+        return;
+      }
+      q.saved = result.transcript;
+      render();
+    } catch { report('Could not read the saved recording from Wispr history.'); }
+  });
+  const dismiss = button('Dismiss recovery', () => forget(recoveryKey));
+  function forget(key) {
+    if (!key || recoveryKey !== key) return;
+    recoveryKey = null;
+    if (current) current.saved = null;
+    if (!disposed) render();
+    ctx.call('forget-recording', { key }).catch(() => report('Could not clear the recovery bookmark.'));
+  }
 
   function render() {
     const phase = current?.phase ?? 'idle';
+    recover.hidden = !recoveryKey || phase === 'waiting' || phase === 'starting';
+    dismiss.hidden = recover.hidden;
+    saved.hidden = !current?.saved;
+    saved.value = current?.saved || '';
     toggle.textContent = current?.resume ? 'Auto Wispr paused' : auto ? 'Auto Wispr on' : 'Auto Wispr off';
     toggle.setAttribute('aria-pressed', String(auto));
     toggle.disabled = phase === 'starting' || phase === 'waiting';
@@ -197,8 +231,18 @@ function attachQuestions(ctx, report, auto) {
     reset.hidden = phase !== 'listening' && !current?.recovery;
     reset.textContent = current?.resume ? 'Flow Bar is idle - start Wispr' : current?.recovery ? 'Flow Bar is idle — reset' : 'Reset tracking';
     status.textContent = { starting: 'Starting Wispr…', listening: 'Wispr started', waiting: 'Waiting for transcript…' }[phase] || '';
+    if (phase === 'pending') status.textContent = 'Press Submit to check the transcript again. Escape clears tracking.';
+    if (current?.saved) status.textContent = 'Recovered speech below. Copy what you need into your answer before submitting.';
     if (current?.resume) status.textContent = 'Auto Wispr paused. A previous recording may still be open. Check the Flow Bar first.';
     else if (current?.recovery) status.textContent = 'Check the Flow Bar. Stop any recording before resetting.';
+  }
+
+  // LearnHarness folds the existing form into an invisible wrapper on scroll.
+  // Keep ownership while folded, but require a visible editor for all actions.
+  function folded(q) {
+    return !disposed && current === q && q?.editor.isConnected &&
+      q.dock.contains(q.form) && q.form.contains(q.editor) &&
+      q.dock.parentElement?.matches('.invisible.h-0.overflow-hidden');
   }
 
   function eligible(q) {
@@ -218,6 +262,7 @@ function attachQuestions(ctx, report, auto) {
 
   function release(q, message) {
     if (current !== q) return;
+    q.stopResult = null;
     q.run = null;
     q.resume = false;
     q.phase = 'idle';
@@ -238,6 +283,10 @@ function attachQuestions(ctx, report, auto) {
       return;
     }
     q.resume = false;
+    q.key = null;
+    q.initial = read(q);
+    q.beforeStop = null;
+    q.resumeAt = 0;
     q.interrupted = false;
     q.recovery = null;
     // Escape can be followed by another recording in the same editor.
@@ -248,7 +297,7 @@ function attachQuestions(ctx, report, auto) {
       focusEnd(q);
       const { token, recovery } = await ctx.call('start', {});
       if (q.run !== run) return;
-      if (!eligible(q) || q.phase !== 'starting') {
+      if ((!eligible(q) && !folded(q)) || q.phase !== 'starting') {
         release(q);
         report('Question changed. Check Wispr’s Flow Bar and press Esc to cancel.');
         return;
@@ -272,59 +321,159 @@ function attachQuestions(ctx, report, auto) {
     }
   }
 
+  const read = q => q.editor.innerText ?? q.editor.textContent;
+  const activeRun = (q, run) => !disposed && current === q && q.run === run && q.editor.isConnected;
+
+  // Preserve the question's token across failures. A stopped session can only
+  // poll for text on a subsequent Submit. It can never toggle the mic again.
+  function hold(q, message) {
+    q.phase = q.stopResult ? 'pending' : 'listening';
+    render();
+    status.textContent = message;
+    ctx.refreshSubmissions();
+  }
+
   async function finish(q, signal) {
-    if (!q || q.phase !== 'listening' || !eligible(q)) return;
+    if (!q || !['listening', 'pending'].includes(q.phase) || !eligible(q)) return;
     const run = q.run;
-    const before = q.editor.innerText ?? q.editor.textContent;
+    const token = q.token;
+    const before = read(q);
+    q.beforeStop ??= before;
+    const live = () => activeRun(q, run) && !signal?.aborted;
     q.recovery = null;
     q.phase = 'waiting';
-    q.paste = null;
     render();
     try {
-      focusEnd(q);
-      const token = q.token;
-      const { manual } = await ctx.call('stop', { token });
-      if (q.run !== run) return;
-      const deadline = Date.now() + 12000;
-      while (eligible(q) && q.phase === 'waiting' && Date.now() < deadline) {
-        await sleep(160);
-        if (q.run !== run) return;
-        if (!eligible(q) || q.phase !== 'waiting') break;
-        const result = await ctx.call('result', { token });
-        if (q.run !== run) return;
-        if (result.cancelled) break;
-        if (manual && result.ready && !q.paste) {
-          const digest = await q.manualPaste;
-          if (q.run !== run) return;
-          if (!eligible(q) || q.phase !== 'waiting' || signal?.aborted) break;
-          if (!digest || !result.digests.includes(digest) || !normal(before) ||
-              q.interrupted || (q.editor.innerText ?? q.editor.textContent) !== before) break;
-          // The host already captured the user's pasted and possibly edited draft.
-          release(q);
-          return { before, field: before };
-        }
-        if (!result.ready || !q.paste) continue;
-        const pasted = q.paste;
-        const digest = await fingerprint(pasted);
-        if (q.run !== run) return;
-        if (!eligible(q) || q.phase !== 'waiting' || q.paste !== pasted) break;
-        const field = q.editor.innerText ?? q.editor.textContent;
-        const transcript = normal(pasted);
-        const finalText = normal(field);
-        if (!transcript || !result.digests.includes(digest) || !finalText.endsWith(transcript)) break;
-        if (normal(finalText.slice(0, -transcript.length)) !== normal(before)) break;
-        const interrupted = q.interrupted || document.activeElement !== q.editor || signal?.aborted;
-        release(q);
-        if (interrupted) {
-          report('Review the transcript before submitting.');
+      const stopDeadline = Date.now() + 15000;
+      let retries = 0;
+      while (!q.stopResult) {
+        if (!live()) return;
+        if (Date.now() >= stopDeadline || retries >= 5) {
+          hold(q, 'Recording may still be active. Return here and press Submit to retry.');
           return;
         }
-        return { before, field };
+        if (!eligible(q) || Date.now() < q.resumeAt) {
+          status.textContent = 'Waiting for LearnHarness focus. Wispr may still be recording.';
+          await sleep(100);
+          continue;
+        }
+        focusEnd(q);
+        status.textContent = 'Finishing recording…';
+        const outcome = await ctx.call('stop', { token });
+        if (outcome.key && !disposed) {
+          recoveryKey = outcome.key;
+          q.key = outcome.key;
+          if (current !== q) render();
+        }
+        if (!activeRun(q, run)) return;
+        if (outcome.retry) {
+          retries++;
+          q.resumeAt = Date.now() + 350;
+          continue;
+        }
+        q.stopResult = outcome;
+        q.stoppedAt = Date.now();
       }
-      release(q, 'Transcript unconfirmed. Review the answer and check the Flow Bar before sending.');
+      const deadline = Date.now() + 30000;
+      const pasteGraceMs = 1500;
+      const manual = q.stopResult.manual;
+      status.textContent = q.stopResult.uncertain
+        ? 'Check the Flow Bar. If still recording, stop Wispr manually.'
+        : 'Waiting for transcript…';
+      while (live() && Date.now() < deadline) {
+        await sleep(160);
+        if (!live()) return;
+        const result = await ctx.call('result', { token });
+        if (!live()) return;
+        if (result.cancelled) {
+          release(q, 'Recording changed or was cancelled. Review your draft.');
+          return;
+        }
+        if (result.empty) {
+          // Wait for a late paste or formatting update before deciding.
+          if (Date.now() - q.stoppedAt < pasteGraceMs || !eligible(q) || Date.now() < q.resumeAt) continue;
+          const safe = result.silent && !q.interrupted && !q.paste && !q.manualPaste &&
+            before === read(q) && before === q.beforeStop && (!q.textMode || normal(before));
+          if (safe) {
+            release(q, 'No speech detected. Your answer is unchanged.');
+            return { before, field: before };
+          }
+          const message = q.textMode && !normal(read(q))
+            ? 'No words received. Type an answer or use Dictate to try again.'
+            : 'No words received. Submit again to send as shown, or retry in Wispr History.';
+          release(q, message);
+          status.textContent = message;
+          return;
+        }
+        if (!result.ready) continue;
+        if (!eligible(q) || Date.now() < q.resumeAt) {
+          status.textContent = 'Transcript ready. Return to this question to finish.';
+          continue;
+        }
+
+        const pasted = q.paste;
+        const digest = pasted ? await fingerprint(pasted) : await q.manualPaste;
+        if (!live()) return;
+        if (q.paste !== pasted || !eligible(q) || Date.now() < q.resumeAt) continue;
+        const field = read(q);
+        const verified = digest && result.digests.includes(digest);
+        const existing = normal(field);
+        if (!q.interrupted && manual && !pasted && existing && field === before) {
+          // The backend already matched the recording ID, timestamp and token.
+          // Without an observed paste, accept only the complete transcript
+          // appended to the original draft. Edits still need a verified paste.
+          const transcript = normal(result.transcript || '');
+          const exact = !digest && transcript && existing.endsWith(transcript) &&
+            normal(existing.slice(0, -transcript.length)) === normal(q.initial);
+          if (verified || exact) {
+            release(q);
+            return { before, field };
+          }
+        }
+        if (!q.interrupted && verified) {
+          if (pasted && existing.endsWith(normal(pasted)) &&
+              normal(existing.slice(0, -normal(pasted).length)) === normal(q.beforeStop)) {
+            release(q);
+            return { before, field };
+          }
+        }
+
+        if (!pasted && !q.manualPaste && !q.interrupted && field === before &&
+            field === q.beforeStop && result.transcript && (!manual || field === q.initial)) {
+          // Give the actual paste priority. Append only to the unchanged original
+          // field and notify LearnHarness so the draft survives a failed send.
+          if (Date.now() - q.stoppedAt < pasteGraceMs) continue;
+          const text = normal(result.transcript);
+          if (!text || existing.endsWith(text)) { q.saved = text; break; }
+          const suffix = (before && !/\s$/.test(before) ? ' ' : '') + text;
+          q.editor.append(document.createTextNode(suffix));
+          q.editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: suffix }));
+          await sleep(80);
+          if (!live()) return;
+          if (eligible(q) && !q.interrupted && !q.paste && read(q) === before + suffix) {
+            release(q);
+            return { before, field: before + suffix };
+          }
+        }
+        if (!pasted && !q.manualPaste && !result.transcript) continue;
+        if (result.transcript && !normal(read(q)).includes(normal(result.transcript))) {
+          // Keep conflicting speech separate from the user's edits, in memory only.
+          q.saved = result.transcript;
+        }
+        break;
+      }
+      if (!live()) return;
+      if (Date.now() >= deadline) {
+        hold(q, 'Check Wispr. Stop manually if needed, then press Submit to check again.');
+        return;
+      }
+      release(q, 'Review the answer before submitting. Your draft was kept.');
     } catch (error) {
-      if (q.run !== run) return;
-      release(q, error.message || 'Could not finish Wispr. Check the Flow Bar.');
+      if (!live()) return;
+      if (q.stopResult) hold(q, 'Could not read the transcript. Press Submit to check again.');
+      else release(q, error.message || 'Check the Flow Bar before continuing.');
+    } finally {
+      if (activeRun(q, run) && q.phase === 'waiting') hold(q, 'Submission interrupted. Check Wispr before retrying.');
     }
   }
 
@@ -357,6 +506,7 @@ function attachQuestions(ctx, report, auto) {
     const editor = [...document.querySelectorAll(questionSelector)]
       .map(dock => dock.querySelector(fieldSelector)?.querySelector('[contenteditable="true"]'))
       .find(el => available(el) && getComputedStyle(el).visibility === 'visible');
+    if (!editor && current && folded(current)) return;
     if (editor && editor === current?.editor) {
       if (!controls.isConnected) current.form.prepend(controls);
       considerStart(current);
@@ -398,14 +548,15 @@ function attachQuestions(ctx, report, auto) {
     if (!q || !event.isTrusted || !q.editor.contains(event.target)) return;
     const text = event.clipboardData?.getData('text/plain') || '';
     if (q.phase === 'listening') {
-      // Check insertion after LearnHarness handles paste. Retain only a fingerprint.
-      q.manualPaste = Promise.resolve().then(() => {
+      // A browser may run microtasks between capture and the editor's paste
+      // handler. Check on the next task, while the user is still editing.
+      q.manualPaste = sleep(0).then(() => {
         const field = q.editor.innerText ?? q.editor.textContent;
         return normal(text) && normal(field).includes(normal(text)) ? fingerprint(text) : null;
       }).catch(() => null);
       return;
     }
-    if (q.phase !== 'waiting') return;
+    if (q.phase !== 'waiting' && q.phase !== 'pending') return;
     if (q.paste) q.interrupted = true;
     q.paste = text;
   }
@@ -413,9 +564,9 @@ function attachQuestions(ctx, report, auto) {
     if (current?.phase === 'waiting' && (event.type === 'pointerdown' || event.type === 'beforeinput' && event.inputType !== 'insertFromPaste')) current.interrupted = true;
     // While listening, finish() checks focus again before stopping Wispr.
     // Once stopping starts, changing windows can redirect the pending paste.
-    if (event.type === 'blur' && current?.phase === 'waiting') {
-      current.interrupted = true;
-      report('Window changed while waiting for Wispr. Review the transcript before submitting.');
+    if ((event.type === 'blur' || event.type === 'focus') && current?.phase === 'waiting') {
+      current.resumeAt = Date.now() + 350;
+      status.textContent = 'Waiting for LearnHarness to regain focus…';
     }
   }
   // LearnHarness captures a frozen draft before running this hook. Replace only
@@ -424,13 +575,13 @@ function attachQuestions(ctx, report, auto) {
     id: 'wispr-answer-guard',
     hasPendingInput(target) {
       return target.type === 'answer' && current?.textMode === true
-        && current.phase === 'listening' && current.editor.isConnected;
+        && ['listening','pending'].includes(current.phase) && current.editor.isConnected;
     },
     async intercept(input, context) {
       if (input.type !== 'answer') return;
       const q = current;
       if (q?.pending) cancelPending();
-      if (q?.phase === 'listening') {
+      if (q && ['listening','pending'].includes(q.phase)) {
         const result = await finish(q, context.signal);
         if (!result || context.signal.aborted || !eligible(q)) return null;
         const channel = q.textMode ? 'answer' : 'thinking';
@@ -439,6 +590,8 @@ function attachQuestions(ctx, report, auto) {
           report('The draft changed while submitting. Review it and submit again.');
           return null;
         }
+        const key = q.key;
+        if (key) context.onAccepted?.(() => forget(key));
         return { ...input, [channel]: { ...input[channel], text: result.field } };
       }
       if (q && q.phase !== 'idle') return null;
@@ -452,11 +605,13 @@ function attachQuestions(ctx, report, auto) {
         report('Answer held. Check the Flow Bar and reset tracking if Wispr is idle.');
         return null;
       }
+      const key = q?.key;
+      if (key && !q.saved) context.onAccepted?.(() => forget(key));
     },
   });
   const observer = new MutationObserver(schedule);
   observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'hidden', 'inert', 'aria-hidden', 'aria-modal', 'open'] });
-  const listeners = { focus: schedule, visibilitychange: schedule, pageshow: schedule, keydown: cancelRecording, paste, pointerdown: interrupt, beforeinput: interrupt };
+  const listeners = { focus: event => { if (event.target === window) interrupt(event); schedule(); }, visibilitychange: schedule, pageshow: schedule, keydown: cancelRecording, paste, pointerdown: interrupt, beforeinput: interrupt };
   for (const [event, handler] of Object.entries(listeners)) window.addEventListener(event, handler, true);
   window.addEventListener('blur', interrupt);
   scan();

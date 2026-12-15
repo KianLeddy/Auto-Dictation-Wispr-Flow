@@ -2,7 +2,7 @@
   "apiVersion": 1,
   "id": "wispr-desktop",
   "name": "Wispr Flow dictation",
-  "version": "1.2.6",
+  "version": "1.2.10",
   "minAppVersion": "0.8.0",
   "description": "Use Wispr Flow for Dictate or enable automatic recording on built-in questions in plugin settings.",
   "main": "main.js",

@@ -34,7 +34,7 @@ test('backend checks ownership, rejects repeats and hashes only the stopped sess
   });
   const api = {};
   const dataDirectory = path.join(tmp, 'plugin');
-  const load = handlers => require('./dist/backend.cjs').activate({
+  const load = handlers => require('../dist/backend.cjs').activate({
     dataDirectory, handle: (key, handler) => handlers[key] = handler
   });
   load(api);

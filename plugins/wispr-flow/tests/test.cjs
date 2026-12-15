@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { setTimeout: wait } = require('node:timers/promises');
-const code = fs.readFileSync(path.join(__dirname, 'dist/main.js'), 'utf8');
+const code = fs.readFileSync(path.join(__dirname, '../dist/main.js'), 'utf8');
 
 async function fixture(t, mode = 'answer', result = 'match', settingsApi) {
   const dom = new JSDOM('<main></main>', { pretendToBeVisual: true, runScripts: 'outside-only' });
@@ -383,7 +383,7 @@ for (const mode of ['answer','thinking']) {
       };
       const backend = {};
       const api = {};
-      const source = fs.readFileSync(path.join(__dirname,'dist/backend.cjs'),'utf8');
+      const source = fs.readFileSync(path.join(__dirname,'../dist/backend.cjs'),'utf8');
       new Function('exports','require','process','__dirname',source)(backend,
         id => id==='node:child_process'?{execFile:fake}:require(id),
         {platform:'win32',env:{APPDATA:tmp}},__dirname);
@@ -411,7 +411,7 @@ test('plugin preference persists across activation, question overrides stay temp
   t.after(()=>fs.rmSync(dir,{recursive:true}));
   function load() {
     const api = {};
-    require('./dist/backend.cjs').activate({dataDirectory:dir,handle:(name,fn)=>api[name]=fn});
+    require('../dist/backend.cjs').activate({dataDirectory:dir,handle:(name,fn)=>api[name]=fn});
     return api;
   }
   const open = () => fixture(t,'answer','match',load());

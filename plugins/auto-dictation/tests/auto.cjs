@@ -161,3 +161,79 @@ for (const order of ['native first', 'wispr first', 'settings delayed']) {
     await x.tick(expected);
   });
 }
+
+test('mutations before dictation-bar mounts preserve pending input ownership', async t => {
+  const x = setup(t, 'answer');
+  x.start();
+  await x.tick(1);
+  // Trigger a scan/focusin before React commits dictation-bar
+  x.d.body.append(x.d.createElement('span'));
+  x.w.dispatchEvent(new x.w.Event('focus'));
+  await Promise.resolve();
+  const bar = x.d.createElement('div');
+  bar.dataset.testid = 'dictation-bar';
+  x.d.body.append(bar);
+  await Promise.resolve();
+  assert.equal(x.hook().hasPendingInput({ type: 'answer' }), true);
+});
+
+test('dispose cancels only plugin-started active recordings, not manual ones', async t => {
+  const x = setup(t, 'answer');
+  let cancels = 0;
+  x.w.addEventListener('lh:kbd-cancel-dictation', () => cancels++);
+  const dispose = x.start();
+  await x.tick(1);
+  const bar = x.d.createElement('div');
+  bar.dataset.testid = 'dictation-bar';
+  x.d.body.append(bar);
+  await Promise.resolve();
+  dispose();
+  assert.equal(cancels, 1);
+
+  const y = setup(t, 'answer');
+  let manualCancels = 0;
+  y.w.addEventListener('lh:kbd-cancel-dictation', () => manualCancels++);
+  const manualBar = y.d.createElement('div');
+  manualBar.dataset.testid = 'dictation-bar';
+  y.d.body.append(manualBar);
+  const disposeManual = y.start();
+  await y.tick(0);
+  disposeManual();
+  assert.equal(manualCancels, 0);
+});
+
+test('cross-window Web Lock prevents duplicate starts across windows and releases on stop', async t => {
+  const held = new Set();
+  const locks = {
+    async request(name, opts, cb) {
+      if (opts?.ifAvailable && held.has(name)) return cb(null);
+      held.add(name);
+      try { return await cb({ name }); }
+      finally { held.delete(name); }
+    }
+  };
+  const x = setup(t, 'answer');
+  Object.defineProperty(x.w.navigator, 'locks', { value: locks, configurable: true });
+  const y = setup(t, 'answer');
+  Object.defineProperty(y.w.navigator, 'locks', { value: locks, configurable: true });
+
+  x.start();
+  await x.tick(1);
+  await Promise.resolve();
+  assert.equal(held.size, 1);
+  const bar = x.d.createElement('div');
+  bar.dataset.testid = 'dictation-bar';
+  x.d.body.append(bar);
+  await Promise.resolve();
+
+  // Second window opens while first window holds the recording lock
+  y.start();
+  await y.tick(0);
+  await Promise.resolve();
+  assert.equal(held.size, 1);
+
+  // First window stops recording -> lock releases
+  bar.remove();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(held.size, 0);
+});

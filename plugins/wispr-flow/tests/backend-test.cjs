@@ -90,3 +90,80 @@ test('backend checks ownership, rejects repeats and hashes only the stopped sess
   assert.equal(calls, 3);
   assert.equal(db.prepare('SELECT count(*) AS n FROM History WHERE status IS NULL').get().n, 4);
 });
+
+test('missing, incompatible and locked history allow idle typed submits and protect active sessions', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wispr-fail-'));
+  const folder = path.join(tmp, 'Wispr Flow');
+  fs.mkdirSync(folder);
+  const old = process.env.APPDATA;
+  process.env.APPDATA = tmp;
+  const original = child.execFile;
+  let calls = 0;
+  let onExec = async () => { calls++; };
+  const fake = () => {};
+  fake[promisify.custom] = (...args) => onExec(...args);
+  child.execFile = fake;
+  const backendPath = require.resolve('../dist/backend.cjs');
+  delete require.cache[backendPath];
+  const dbPath = path.join(folder, 'flow.sqlite');
+  let lockDb;
+  t.after(() => {
+    try { lockDb?.exec('ROLLBACK'); } catch {}
+    try { lockDb?.close(); } catch {}
+    process.env.APPDATA = old;
+    child.execFile = original;
+    delete require.cache[backendPath];
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const api = {};
+  require(backendPath).activate({
+    dataDirectory: path.join(tmp, 'plugin'),
+    handle: (key, handler) => api[key] = handler
+  });
+
+  // 1. Missing flow.sqlite & config.json
+  assert.deepEqual(api['recording-state'](), { active: false, uncertain: false, unavailable: 'missing' });
+  await assert.rejects(api.start({}), /history was not found/i);
+  await assert.rejects(api.toggle({}), /settings were not found/i);
+  assert.equal(calls, 0);
+
+  // 2. Incompatible schema (no History table)
+  const badDb = new DatabaseSync(dbPath);
+  badDb.exec('CREATE TABLE Other(id INTEGER)');
+  badDb.close();
+  assert.deepEqual(api['recording-state'](), { active: false, uncertain: false, unavailable: 'incompatible' });
+  await assert.rejects(api.start({}), /incompatible/i);
+  assert.equal(calls, 0);
+  fs.rmSync(dbPath, { force: true });
+
+  // 3. Locked database when idle vs when a recording session is active
+  fs.writeFileSync(path.join(folder, 'config.json'), JSON.stringify({ prefs: { user: { shortcuts: { '162+32+91': 'popo' } } } }));
+  const db = new DatabaseSync(dbPath);
+  db.exec('CREATE TABLE History(timestamp TEXT, status TEXT, duration REAL, pastedText TEXT, formattedText TEXT)');
+  db.close();
+  lockDb = new DatabaseSync(dbPath);
+  lockDb.exec('BEGIN EXCLUSIVE');
+  assert.deepEqual(api['recording-state'](), { active: false, uncertain: false, unavailable: 'locked' });
+  await assert.rejects(api.start({}), /temporarily busy/i);
+  lockDb.exec('ROLLBACK');
+  lockDb.close();
+  lockDb = null;
+
+  // Start a real session, then lock DB -> recording-state must hold submission (active+uncertain)
+  onExec = async () => {
+    calls++;
+    const w = new DatabaseSync(dbPath);
+    w.prepare('INSERT INTO History(timestamp) VALUES(?)').run(new Date().toISOString());
+    w.close();
+  };
+  await api.start({});
+  lockDb = new DatabaseSync(dbPath);
+  lockDb.exec('BEGIN EXCLUSIVE');
+  const held = api['recording-state']();
+  assert.equal(held.active, true);
+  assert.equal(held.uncertain, true);
+  assert.equal(held.unavailable, 'locked');
+  await api['reset-recording'](held);
+  assert.deepEqual(api['recording-state'](), { active: false, uncertain: false, unavailable: 'locked' });
+});

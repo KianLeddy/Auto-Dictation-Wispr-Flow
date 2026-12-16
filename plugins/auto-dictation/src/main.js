@@ -24,8 +24,29 @@ export function activate(ctx) {
   // Only the free-text question whose recording we started may submit
   // before its transcript arrives. LearnHarness finalizes and validates it.
   let owner = null, pendingInput = false;
+  let startedByPlugin = false, sawBar = false, startedAt = 0;
+  let lockRelease = null, lockPending = false, lockGraceTimer;
+  const lockName = 'learnharness-dictation.recording.v1';
+
   function recording() {
     return !!document.querySelector('[data-testid="dictation-bar"]');
+  }
+  function releaseLock() {
+    clearTimeout(lockGraceTimer);
+    lockGraceTimer = null;
+    if (!lockRelease) return;
+    const release = lockRelease;
+    lockRelease = null;
+    release();
+  }
+  function ensureLock() {
+    if (lockRelease || lockPending || disposed || !navigator.locks?.request) return;
+    lockPending = true;
+    navigator.locks.request(lockName, { ifAvailable: true }, lock => {
+      lockPending = false;
+      if (!lock || disposed || (!recording() && !startedByPlugin)) return;
+      return new Promise(resolve => { lockRelease = resolve; });
+    }).catch(() => { lockPending = false; });
   }
   function ownsRecording() {
     return !disposed && owner?.isConnected && visible(owner) &&
@@ -39,8 +60,22 @@ export function activate(ctx) {
     async intercept() {} // Leave the native answer unchanged.
   });
   function refresh() {
-    if (!owner) return;
-    if (!owner.isConnected || !recording()) owner = null;
+    const isRec = recording();
+    if (isRec) {
+      if (startedByPlugin) sawBar = true;
+      clearTimeout(lockGraceTimer);
+      lockGraceTimer = null;
+      ensureLock();
+    } else {
+      const grace = startedByPlugin && !sawBar && (Date.now() - startedAt < 2500);
+      if (!grace) {
+        startedByPlugin = false;
+        sawBar = false;
+        owner = null;
+        releaseLock();
+      }
+    }
+    if (owner && !owner.isConnected) owner = null;
     const next = !!ownsRecording();
     if (next === pendingInput) return;
     pendingInput = next;
@@ -82,6 +117,26 @@ export function activate(ctx) {
     return a && b && a.dock === b.dock && a.editor === b.editor && a.button === b.button;
   }
 
+  function commitStart(next) {
+    if (disposed || pending !== next) return false;
+    if (!same(next, candidate())) { cancel(); scan(); return false; }
+    const { dock, editor, button } = next;
+    const textMode = !!editor.closest('[data-testid="answer-field"]');
+    if (textMode) editor.focus({ preventScroll: true });
+    if (disposed || pending !== next) return false;
+    if ((textMode && document.activeElement !== editor) || !same(next, candidate())) { cancel(); return false; }
+    handled.add(dock);
+    cancel();
+    // LearnHarness already routes speech to the question without focus.
+    dock[autoOwner] = 'native';
+    startedByPlugin = true;
+    sawBar = false;
+    startedAt = Date.now();
+    owner = textMode ? editor : null;
+    button.click();
+    return true;
+  }
+
   function scan() {
     if (disposed) return;
     refresh();
@@ -92,18 +147,22 @@ export function activate(ctx) {
     pending = next;
     timer = setTimeout(() => {
       if (disposed || pending !== next) return;
-      if (!same(next, candidate())) { cancel(); return scan(); }
-      const { dock, editor, button } = next;
-      const textMode = !!editor.closest('[data-testid="answer-field"]');
-      if (textMode) editor.focus({ preventScroll: true });
-      if (disposed || pending !== next) return;
-      if ((textMode && document.activeElement !== editor) || !same(next, candidate())) return cancel();
-      handled.add(dock);
-      cancel();
-      // LearnHarness already routes speech to the question without focus.
-      dock[autoOwner] = 'native';
-      owner = textMode ? editor : null;
-      button.click();
+      if (navigator.locks?.request && !lockRelease) {
+        if (lockPending) return;
+        lockPending = true;
+        navigator.locks.request(lockName, { ifAvailable: true }, lock => {
+          lockPending = false;
+          if (!lock) {
+            if (!disposed && pending === next) { handled.add(next.dock); cancel(); }
+            return;
+          }
+          if (!commitStart(next)) return;
+          lockGraceTimer = setTimeout(refresh, 2600);
+          return new Promise(resolve => { lockRelease = resolve; });
+        }).catch(() => { lockPending = false; });
+        return;
+      }
+      commitStart(next);
     }, 350);
   }
 
@@ -129,12 +188,18 @@ export function activate(ctx) {
   for (const [target, type, handler] of listeners) target.addEventListener(type, handler, true);
   function dispose() {
     if (disposed) return;
+    const shouldCancel = startedByPlugin && recording();
     disposed = true;
+    startedByPlugin = false;
+    sawBar = false;
+    owner = null;
+    releaseLock();
     unregister();
     cancel();
     observer.disconnect();
     for (const [target, type, handler] of listeners) target.removeEventListener(type, handler, true);
     ctx.signal?.removeEventListener('abort', dispose);
+    if (shouldCancel) window.dispatchEvent(new Event('lh:kbd-cancel-dictation'));
   }
   ctx.signal?.addEventListener('abort', dispose, { once: true });
   scan();

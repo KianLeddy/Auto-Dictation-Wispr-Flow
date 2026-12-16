@@ -6,13 +6,38 @@ const path = require("node:path");
 const fs = require("node:fs");
 const run = promisify(execFile);
 
+function classifyHistoryError(error) {
+    const text = String(error?.message || error || "");
+    if (/unable to open database file|ENOENT|SQLITE_CANTOPEN/i.test(text)) {
+        const err = new Error("Wispr Flow history was not found. Open Wispr Flow with local history enabled, or type your answer.");
+        err.historyCode = "missing";
+        return err;
+    }
+    if (/database is locked|database is busy|SQLITE_BUSY|SQLITE_LOCKED/i.test(text) || error?.errcode === 5 || error?.errcode === 6) {
+        const err = new Error("Wispr Flow history is temporarily busy. Try again, or type your answer.");
+        err.historyCode = "locked";
+        return err;
+    }
+    if (/no such table|no such column|not a database|malformed|SQLITE_CORRUPT/i.test(text)) {
+        const err = new Error("Wispr Flow history format is incompatible with this plugin version.");
+        err.historyCode = "incompatible";
+        return err;
+    }
+    const err = new Error(text || "Could not read Wispr Flow history.");
+    err.historyCode = "unavailable";
+    return err;
+}
+
 function history(sql, ...args) {
     const { DatabaseSync } = require("node:sqlite");
-    const db = new DatabaseSync(path.join(process.env.APPDATA, "Wispr Flow", "flow.sqlite"), { readOnly: true });
+    let db;
     try {
+        db = new DatabaseSync(path.join(process.env.APPDATA, "Wispr Flow", "flow.sqlite"), { readOnly: true, timeout: 500 });
         return db.prepare(sql).get(...args);
+    } catch (error) {
+        throw classifyHistoryError(error);
     } finally {
-        db.close();
+        try { db?.close(); } catch {}
     }
 }
 
@@ -26,7 +51,15 @@ function recording(row) {
 
 async function shortcut(stopping = false) {
     if (process.platform !== "win32") throw new Error("Wispr requires Windows.");
-    const config = JSON.parse(fs.readFileSync(path.join(process.env.APPDATA, "Wispr Flow", "config.json"), "utf8"));
+    let config;
+    try {
+        config = JSON.parse(fs.readFileSync(path.join(process.env.APPDATA, "Wispr Flow", "config.json"), "utf8"));
+    } catch (error) {
+        if (error?.code === "ENOENT") {
+            throw new Error("Wispr Flow settings were not found. Open Wispr Flow and set the hands-free shortcut (Ctrl + Win + Space).");
+        }
+        throw new Error("Could not read Wispr Flow settings. Check Wispr Flow and try again.");
+    }
     if (config.prefs?.user?.shortcuts?.["162+32+91"] !== "popo") {
         throw new Error("Check the Wispr hands-free shortcut (Ctrl + Win + Space).");
     }
@@ -126,8 +159,24 @@ exports.activate = (ctx) => {
         if (!session || token !== session.token) throw new Error("This recording is no longer available.");
         return session;
     }
-    ctx.handle("recording-state", () => busy ? { active: true, busy: true } : state(latest()));
+    ctx.handle("recording-state", () => {
+        if (busy) return { active: true, busy: true };
+        try {
+            return state(latest());
+        } catch (error) {
+            // If we started a recording and history became unreadable, hold submissions for review.
+            // When idle, missing/locked/incompatible history must not block typed answers.
+            if (session && !session.stopped) {
+                return { active: true, uncertain: true, unavailable: error.historyCode || "unavailable", message: error.message };
+            }
+            return { active: false, uncertain: false, unavailable: error.historyCode || "unavailable" };
+        }
+    });
     ctx.handle("reset-recording", exclusive(async reference => {
+        if (reference?.unavailable && session && !session.stopped) {
+            session = undefined;
+            return { ok: true };
+        }
         const row = latest();
         if (!sameRow(row, reference) || !recording(row)) {
             throw new Error("Wispr changed since the check. Check the Flow Bar again.");
@@ -137,7 +186,13 @@ exports.activate = (ctx) => {
         return { ok: true };
     }));
     ctx.handle("toggle", exclusive(async () => {
-        if (state(latest()).active) throw new Error("Finish the current question recording first.");
+        let active = false;
+        try {
+            active = state(latest()).active;
+        } catch {
+            active = Boolean(session && !session.stopped);
+        }
+        if (active) throw new Error("Finish the current question recording first.");
         await shortcut();
         return { ok: true };
     }));

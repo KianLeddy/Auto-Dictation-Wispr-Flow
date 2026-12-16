@@ -37,6 +37,6 @@ Automated tests use simulated questions, shortcuts and temporary history databas
 
 ## Limitations and privacy
 
-The prototype triggers Ctrl+Win+Space and reads Wispr's local settings and recording history, including transcript text for verification. The database format is unsupported and history can be disabled. Missing history can block typed submissions in this baseline. Wispr handles microphone capture and transcription. The Windows helper is unsigned.
+The prototype triggers Ctrl+Win+Space and reads Wispr's local settings and recording history, including transcript text for verification. The database format is unsupported and history can be disabled. Missing, locked or incompatible history leaves idle typed submissions working while holding active unverified recordings for review. Wispr handles microphone capture and transcription. The Windows helper is unsigned.
 
 Public release is on hold. Review [the roadmap](../../docs/ROADMAP.md) and [open work](../../docs/BACKLOG.md) before distributing.

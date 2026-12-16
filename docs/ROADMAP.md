@@ -6,6 +6,8 @@ Phase 3 is merged. Both plugins are development builds for LearnHarness 0.9.0. U
 
 Start with standalone Auto Dictation. Use the [test checklist](BACKLOG.md) and record the app version, engine, expected result and actual result for failures. Fix and retest lost speech, duplicate starts, accidental submissions and recording that continues after exit before packaging.
 
+See [PHASE-4-VALIDATION.md](PHASE-4-VALIDATION.md) for the LearnHarness 0.9.0 isolated desktop validation results (17/17 Auto Dictation, 6/6 Wispr Flow failure modes, 184/184 automated tests), defects fixed, and the two remaining live physical-mic / live-Wispr checks.
+
 ## Phase 5 - Packaging and beta
 
 Prepare a separate versioned archive and installation guide for each plugin. Test each archive on a clean Windows profile, upgrade an existing installation and verify rollback. Start with Auto Dictation if Wispr-specific privacy or compatibility questions remain open.

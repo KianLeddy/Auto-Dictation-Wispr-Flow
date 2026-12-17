@@ -237,3 +237,25 @@ test('cross-window Web Lock prevents duplicate starts across windows and release
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(held.size, 0);
 });
+
+test('dictation-meter style ticks do not trigger layout scans while recording', async t => {
+  const x = setup(t, 'answer');
+  x.start();
+  await x.tick(1);
+  const bar = x.d.createElement('div');
+  bar.dataset.testid = 'dictation-bar';
+  const meter = x.d.createElement('div');
+  meter.dataset.testid = 'dictation-meter';
+  const cell = x.d.createElement('span');
+  meter.append(cell);
+  bar.append(meter);
+  x.d.body.append(bar);
+  await Promise.resolve();
+
+  let rectReads = 0;
+  const origRects = x.w.HTMLElement.prototype.getClientRects;
+  x.w.HTMLElement.prototype.getClientRects = function () { rectReads++; return origRects.call(this); };
+  for (let i = 0; i < 20; i++) cell.style.height = `${4 + (i % 10)}px`;
+  await Promise.resolve();
+  assert.equal(rectReads, 0);
+});

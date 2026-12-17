@@ -4,8 +4,9 @@ const { execFileSync } = require('node:child_process');
 
 process.chdir(__dirname);
 if (process.platform !== 'win32') throw Error('Build on Windows with .NET Framework 4.x.');
-if (require('../../package.json').version !== require('./manifest.json').version)
-  throw Error('Package and manifest versions must match.');
+const manifest = require('./manifest.json');
+if (!/^(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})$/.test(manifest.version))
+  throw Error('Manifest version must be plain numeric x.y.z: ' + manifest.version);
 for (const dir of ['dist', 'dist/assets']) {
   if (!fs.existsSync(dir)) fs.mkdirSync(dir);
   if (!fs.lstatSync(dir).isDirectory()) throw Error('Expected a local directory at ' + dir);

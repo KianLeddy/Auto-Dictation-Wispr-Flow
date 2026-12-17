@@ -4,6 +4,8 @@
   "name": "Auto Dictation",
   "version": "0.1.0",
   "minAppVersion": "0.9.0",
-  "description": "Enabling this plugin starts LearnHarness dictation automatically for new empty questions. Disable Wispr Flow first.",
+  "author": "Kian Ledwidge",
+  "icon": "mic",
+  "description": "Automatically starts LearnHarness's configured dictation on new empty questions while preserving keyboard navigation and drafts.",
   "main": "main.js"
 }

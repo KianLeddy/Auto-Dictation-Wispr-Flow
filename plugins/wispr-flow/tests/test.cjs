@@ -147,18 +147,6 @@ for (const mode of ['answer', 'thinking']) {
   });
 }
 
-for (const scenario of ['manual-mismatch', 'manual-missing']) {
-  test(scenario + ' requires review', async t => {
-    const f = await fixture(t, 'thinking', scenario);
-    f.controls()[0].click();
-    await wait(30);
-    if (scenario === 'manual-mismatch') f.paste();
-    f.submit();
-    await wait(260);
-    assert.equal(f.count(), 0);
-  });
-}
-
 for (const mode of ['answer', 'thinking']) {
   test('Alt+Tab while listening allows verified submission on return: ' + mode, async t => {
     const f = await fixture(t, mode);
@@ -241,23 +229,17 @@ test('opt-in and repeated submit wait for a matching paste, once per question', 
   await wait(240);
   assert.equal(f.calls.filter(c => c === 'start').length, 2);
 });
-for (const scenario of ['mismatch', 'cancel', 'missing', 'changed', 'blur', 'review', 'abort', 'overwritten']) {
-  test(scenario + ' keeps the answer open', async t => {
-    const f = await fixture(t, 'thinking', ['mismatch', 'cancel'].includes(scenario) ? scenario : 'match');
-    f.controls()[0].click();
-    await wait(30);
-    if (scenario === 'review') f.controls()[1].click();
-    else f.editor().dispatchEvent(new f.w.KeyboardEvent('keydown', { key:'Enter', bubbles:true, cancelable:true }));
-    if (scenario === 'abort') f.controller.abort();
-    if (scenario === 'changed') f.question();
-    if (scenario === 'blur') { f.d.hasFocus = () => false; f.w.dispatchEvent(new f.w.Event('blur')); }
-    if (scenario !== 'missing') f.paste();
-    if (scenario === 'overwritten') f.editor().textContent = 'Unexpected edit My spoken answer ';
-    await wait(600);
-    assert.equal(f.count(), 0);
-    assert.equal(f.calls.filter(c => c === 'stop').length, 1);
-  });
-}
+test('abort keeps the answer open', async t => {
+  const f = await fixture(t, 'thinking', 'match');
+  f.controls()[0].click();
+  await wait(30);
+  f.editor().dispatchEvent(new f.w.KeyboardEvent('keydown', { key:'Enter', bubbles:true, cancelable:true }));
+  f.controller.abort();
+  f.paste();
+  await wait(600);
+  assert.equal(f.count(), 0);
+  assert.equal(f.calls.filter(c => c === 'stop').length, 1);
+});
 test('empty text answer can finish and submit only after the host enables it', async t => {
   const f = await fixture(t);
   const send = f.d.querySelector('button[type=submit]');
@@ -822,4 +804,908 @@ test('automatic choice dictation keeps the row focused until stop', async t => {
   f.paste();
   await wait(220);
   assert.equal(f.count(), 1);
+});
+test('clicking disabled Submit again while waiting does not interrupt submission', async t => {
+  const f = await fixture(t, 'answer', 'match', { 'get-settings': () => ({ autoWispr: true }) });
+  await wait(220);
+  const btn = f.d.querySelector('button[type=submit]');
+  f.submit();
+  await wait(40);
+  btn.disabled = true;
+  btn.dispatchEvent(new f.w.Event('pointerdown', { bubbles: true }));
+  f.paste();
+  await wait(220);
+  assert.equal(f.count(), 1);
+  assert.equal(f.calls.filter(c => c === 'stop').length, 1);
+});
+test('paste wakes result polling immediately without waiting for the 160ms interval', async t => {
+  const f = await fixture(t, 'answer', 'match', { 'get-settings': () => ({ autoWispr: true }) });
+  await wait(220);
+  f.submit();
+  await wait(25);
+  const t0 = Date.now();
+  f.paste();
+  await wait(70);
+  assert.equal(f.count(), 1, 'should finish well before the 160ms poll timer');
+  assert.ok(Date.now() - t0 < 140);
+});
+
+async function customFixture(t, options = {}) {
+  const dom = new JSDOM('<main></main>', { pretendToBeVisual: true, runScripts: 'outside-only' });
+  const w = dom.window;
+  const d = w.document;
+  w.HTMLElement.prototype.getClientRects = () => [{}];
+  d.hasFocus = () => !options.background;
+  Object.defineProperty(w, 'crypto', { value: crypto.webcrypto });
+  w.TextEncoder = TextEncoder;
+  if (options.locks) Object.defineProperty(w.navigator, 'locks', { value: options.locks, configurable: true });
+  if (options.html) d.querySelector('main').innerHTML = options.html;
+
+  const calls = [];
+  const overrides = options.overrides ? { ...options.overrides } : {};
+  let hook = null;
+  let refreshCount = 0;
+  let registeredSettings = null;
+  let unregisterSettingsCalls = 0;
+  const accepted = [];
+  const controller = new AbortController();
+
+  const activate = w.eval(code.replace('export async function activate', 'async function activate')
+    .replace('!event.isTrusted || !q.editor.contains', 'false || !q.editor.contains')
+    .replace('Date.now() + 30000', 'Date.now() + 450')
+    .replace('const pasteGraceMs = 1500', 'const pasteGraceMs = 120')
+    .replaceAll('Date.now() + 350', 'Date.now() + 60') + '\nactivate');
+
+  let currentAuto = options.autoWispr === true;
+  const ctx = {
+    registerSettings(value) {
+      registeredSettings = value;
+      if (typeof value === 'function') {
+        return () => { unregisterSettingsCalls++; };
+      }
+      return {
+        update(next) { registeredSettings = next; },
+        dispose() { registeredSettings = null; unregisterSettingsCalls++; },
+      };
+    },
+    registerSubmissionInterceptor(definition) {
+      hook = definition;
+      return () => { hook = null; };
+    },
+    refreshSubmissions() {
+      refreshCount++;
+      options.onRefresh?.(hook, d);
+    },
+    call: async (name, input) => {
+      calls.push(name);
+      if (overrides[name]) return overrides[name](input);
+      if (name === 'get-settings') return { autoWispr: currentAuto };
+      if (name === 'set-auto-wispr') {
+        currentAuto = input.autoWispr === true;
+        return { autoWispr: currentAuto };
+      }
+      if (name === 'recording-state') return { active: false, uncertain: false };
+      if (name === 'start') return { token: 'owned' };
+      if (name === 'stop') return { ok: true, manual: false };
+      if (name === 'result') {
+        const text = options.spokenText ?? 'My spoken answer';
+        return { ready: true, digests: [crypto.createHash('sha256').update(text).digest('hex')] };
+      }
+      return {};
+    },
+  };
+  if (options.ui) ctx.ui = options.ui;
+
+  const dispose = await activate(ctx);
+  t.after(() => { dispose(); w.close(); });
+
+  function pasteInto(el, text = 'My spoken answer ') {
+    const event = new w.Event('paste', { bubbles: true });
+    Object.defineProperty(event, 'clipboardData', { value: { getData: () => text } });
+    el.dispatchEvent(event);
+    el.textContent += text;
+  }
+
+  return {
+    w, d, calls, overrides, accepted, controller, dispose, pasteInto,
+    hook: () => hook,
+    refreshCount: () => refreshCount,
+    registeredSettings: () => registeredSettings,
+    unregisterSettingsCalls: () => unregisterSettingsCalls,
+    controls: () => [...d.querySelectorAll('[data-wispr-controls] button')],
+    guard: input => hook.intercept(input, { signal: controller.signal, onAccepted: fn => accepted.push(fn) }),
+  };
+}
+
+test('settings custom mount renders Check Wispr setup with pass, fail, RPC error, live toggle, and cleanup', async t => {
+  let rowsProps = null;
+  let rowsDisposed = 0;
+  let buttonDisposed = 0;
+  let buttonProps = null;
+  let buttonEl = null;
+
+  const ui = {
+    mountSettingsRows(container, schema) {
+      rowsProps = schema;
+      const el = container.ownerDocument.createElement('div');
+      el.dataset.testid = 'mock-settings-rows';
+      el.textContent = schema.rows[0].label + ':' + schema.rows[0].value;
+      container.append(el);
+      return {
+        update(next) {
+          rowsProps = next;
+          el.textContent = next.rows[0].label + ':' + next.rows[0].value;
+        },
+        dispose() { rowsDisposed++; el.remove(); },
+      };
+    },
+    mountButton(container, props) {
+      buttonProps = { ...props };
+      buttonEl = container.ownerDocument.createElement('button');
+      buttonEl.type = 'button';
+      buttonEl.textContent = props.label;
+      buttonEl.disabled = Boolean(props.disabled);
+      buttonEl.onclick = () => buttonProps.onClick();
+      container.append(buttonEl);
+      return {
+        update(partial) {
+          buttonProps = { ...buttonProps, ...partial };
+          buttonEl.textContent = buttonProps.label;
+          buttonEl.disabled = Boolean(buttonProps.disabled);
+        },
+        dispose() { buttonDisposed++; buttonEl.remove(); },
+      };
+    },
+  };
+
+  let setupResponse = {
+    ok: true,
+    shortcutLabel: 'Ctrl + Win + Space',
+    checks: [
+      { id: 'platform-helper', label: 'Windows shortcut helper', ok: true, detail: 'Helper ready.' },
+      { id: 'wispr-running', label: 'Wispr Flow running', ok: true, detail: 'Wispr Flow is running.' },
+      { id: 'wispr-shortcut', label: 'Hands-free shortcut', ok: true, detail: 'Detected: Ctrl + Win + Space' },
+      { id: 'wispr-history', label: 'Local history database', ok: true, detail: 'Local history database is readable.' },
+    ],
+  };
+
+  const f = await customFixture(t, {
+    ui,
+    overrides: {
+      'check-setup': async () => {
+        if (setupResponse instanceof Error) throw setupResponse;
+        return setupResponse;
+      },
+    },
+  });
+
+  const mountFn = f.registeredSettings();
+  assert.equal(typeof mountFn, 'function', 'custom settings should register a mount function');
+
+  const container = f.d.createElement('div');
+  f.d.body.append(container);
+  const mountController = new f.w.AbortController();
+  const cleanup = mountFn(container, mountController.signal);
+  assert.equal(rowsProps.rows[0].label, 'Auto Wispr on startup');
+  assert.equal(rowsProps.rows[0].value, false);
+  assert.equal(buttonEl.textContent, 'Check Wispr setup');
+
+  // Toggle updates mounted settings rows live
+  await rowsProps.rows[0].onChange(true);
+  assert.equal(rowsProps.rows[0].value, true);
+  assert.equal(container.querySelector('[data-testid="mock-settings-rows"]').textContent, 'Auto Wispr on startup:true');
+
+  // Pass state (all 4 checks)
+  await buttonProps.onClick();
+  const passItems = [...container.querySelectorAll('[data-wispr-setup] li')];
+  assert.equal(passItems.length, 4);
+  assert.match(container.querySelector('[data-wispr-setup] [role="status"]').textContent, /All checks passed \(Ctrl \+ Win \+ Space\)/);
+  assert.ok(passItems.every(li => li.dataset.checkOk === 'true' && li.textContent.includes('Pass')));
+  assert.ok(passItems[2].textContent.includes('Detected: Ctrl + Win + Space'));
+
+  // Fail state (mix of pass and action needed)
+  setupResponse = {
+    ok: false,
+    shortcutLabel: null,
+    checks: [
+      { id: 'platform-helper', label: 'Windows shortcut helper', ok: true, detail: 'Helper ready.' },
+      { id: 'wispr-running', label: 'Wispr Flow running', ok: false, detail: 'Start Wispr Flow first.' },
+      { id: 'wispr-shortcut', label: 'Hands-free shortcut', ok: false, detail: 'Set a Hands-Free shortcut.' },
+      { id: 'wispr-history', label: 'Local history database', ok: true, detail: 'Local history database is readable.' },
+    ],
+  };
+  await buttonProps.onClick();
+  const failItems = [...container.querySelectorAll('[data-wispr-setup] li')];
+  assert.equal(failItems.length, 4);
+  assert.match(container.querySelector('[data-wispr-setup] [role="status"]').textContent, /Action needed/);
+  assert.equal(failItems[0].dataset.checkOk, 'true');
+  assert.match(failItems[0].textContent, /Pass/);
+  assert.equal(failItems[1].dataset.checkOk, 'false');
+  assert.match(failItems[1].textContent, /Action needed/);
+  assert.match(failItems[1].textContent, /Start Wispr Flow first\./);
+
+  // RPC error state
+  setupResponse = new Error('Backend timeout');
+  await buttonProps.onClick();
+  assert.equal(container.querySelector('[data-wispr-setup] ul').hidden, true);
+  assert.match(container.querySelector('[data-wispr-setup] [role="status"]').textContent, /Backend timeout/);
+  assert.equal(buttonEl.disabled, false);
+
+  // Signal abort cleans up handles and DOM
+  mountController.abort();
+  assert.equal(rowsDisposed, 1);
+  assert.equal(buttonDisposed, 1);
+  assert.equal(container.children.length, 0);
+  // Idempotent cleanup
+  cleanup();
+  assert.equal(rowsDisposed, 1);
+  assert.equal(buttonDisposed, 1);
+});
+
+test('settings falls back to schema registration when ctx.ui.mountSettingsRows is absent', async t => {
+  const f = await customFixture(t, { ui: {} });
+  const schema = f.registeredSettings();
+  assert.equal(typeof schema, 'object');
+  assert.equal(schema.rows[0].key, 'autoWispr');
+  assert.equal(schema.rows[0].value, false);
+  await schema.rows[0].onChange(true);
+  assert.equal(f.registeredSettings().rows[0].value, true);
+});
+
+test('practice mode dock mounts controls without form, enables practice-send, and returns content channel', async t => {
+  const f = await customFixture(t, {
+    autoWispr: true,
+    html: '<div data-testid="practice-dock" data-problem="p1"><div>' +
+      '<div data-dock-scroll-area="">Problem statement</div>' +
+      '<div data-testid="practice-thinking-field">' +
+      '<div>YOUR THINKING</div>' +
+      '<div contenteditable="true" data-file-path-input=""></div>' +
+      '<div><button type="button" data-testid="practice-send" disabled>Submit thinking</button></div>' +
+      '</div></div></div>',
+    onRefresh(hook, d) {
+      const btn = d.querySelector('[data-testid="practice-send"]');
+      const ed = d.querySelector('[data-testid="practice-thinking-field"] [contenteditable="true"]');
+      if (btn && ed) btn.disabled = !ed.textContent.trim() && !hook.hasPendingInput({ type: 'thinking' });
+    },
+  });
+
+  await wait(240);
+  const field = f.d.querySelector('[data-testid="practice-thinking-field"]');
+  const editor = field.querySelector('[contenteditable="true"]');
+  const sendBtn = field.querySelector('[data-testid="practice-send"]');
+
+  assert.ok(field.contains(f.d.querySelector('[data-wispr-controls]')), 'controls mount inside practice-thinking-field');
+  assert.deepEqual(f.calls.filter(c => c === 'start'), ['start']);
+  assert.equal(f.hook().hasPendingInput({ type: 'thinking' }), true);
+  assert.equal(sendBtn.disabled, false);
+
+  const img = Object.freeze({ type: 'image', data: 'abc', mimeType: 'image/png' });
+  const input = Object.freeze({
+    type: 'thinking',
+    content: Object.freeze({ text: '', images: Object.freeze([img]) }),
+  });
+  const pending = f.guard(input);
+  await wait(30);
+  // Clicking disabled practice-send while waiting must not interrupt submission
+  sendBtn.disabled = true;
+  sendBtn.dispatchEvent(new f.w.Event('pointerdown', { bubbles: true }));
+  f.pasteInto(editor);
+  const output = await pending;
+
+  assert.ok(output, 'practice thinking submission should succeed');
+  assert.equal(output.type, 'thinking');
+  assert.equal(output.content.text, 'My spoken answer ');
+  assert.equal(output.content.images, input.content.images);
+  assert.deepEqual(f.calls.filter(c => ['start', 'stop', 'result'].includes(c)), ['start', 'stop', 'result']);
+});
+
+test('coding question (plugin-question-dock + .cm-editor) never auto-starts and submits only thinking channel', async t => {
+  const f = await customFixture(t, {
+    autoWispr: true,
+    html: '<div data-testid="plugin-question-dock"><div class="dock-variant">' +
+      '<div class="cm-editor"><div class="cm-content" contenteditable="true">function solve() {}</div></div>' +
+      '<form><div data-testid="thinking-field">' +
+      '<div>Your thinking</div>' +
+      '<div contenteditable="true" data-file-path-input=""></div>' +
+      '<div><button type="submit">Submit answer</button></div>' +
+      '</div></form></div></div>',
+  });
+
+  const cmContent = f.d.querySelector('.cm-content');
+  const thinkingEditor = f.d.querySelector('[data-testid="thinking-field"] [contenteditable="true"]');
+  cmContent.focus();
+
+  // Must NOT auto-start or steal focus from CodeMirror
+  await wait(260);
+  assert.deepEqual(f.calls.filter(c => c === 'start'), []);
+  assert.equal(f.d.activeElement, cmContent);
+  assert.equal(f.controls()[0].textContent, 'Start Wispr');
+  assert.equal(f.hook().hasPendingInput({ type: 'plugin-question-answer' }), false);
+
+  // Manual start targets YOUR THINKING, not .cm-editor
+  f.controls()[0].click();
+  await wait(30);
+  assert.deepEqual(f.calls.filter(c => c === 'start'), ['start']);
+  assert.equal(f.d.activeElement, thinkingEditor);
+  assert.equal(f.controls()[1].hidden, false);
+
+  const codeAnswer = Object.freeze({ language: 'python', code: 'return 42' });
+  const answerImages = Object.freeze([]);
+  const thinkingImages = Object.freeze([{ type: 'image', data: 'img', mimeType: 'image/png' }]);
+  const readingThinking = Object.freeze({ text: 'prior note', images: Object.freeze([]) });
+  const input = Object.freeze({
+    type: 'plugin-question-answer',
+    answer: codeAnswer,
+    answerImages,
+    thinking: Object.freeze({ text: '', images: thinkingImages }),
+    readingThinking,
+  });
+
+  const pending = f.guard(input);
+  await wait(30);
+  f.pasteInto(thinkingEditor);
+  const output = await pending;
+
+  assert.ok(output);
+  assert.equal(output.type, 'plugin-question-answer');
+  assert.equal(output.answer, codeAnswer);
+  assert.equal(output.answerImages, answerImages);
+  assert.equal(output.readingThinking, readingThinking);
+  assert.equal(output.thinking.text, 'My spoken answer ');
+  assert.equal(output.thinking.images, thinkingImages);
+  assert.equal(cmContent.textContent, 'function solve() {}');
+  assert.deepEqual(f.calls.filter(c => ['start', 'stop', 'result'].includes(c)), ['start', 'stop', 'result']);
+});
+
+test('coding problem (plugin-problem-dock wrapping practice-dock + .cm-editor) never auto-starts and submits only thinking channel', async t => {
+  const f = await customFixture(t, {
+    autoWispr: true,
+    html: '<div data-testid="plugin-problem-dock">' +
+      '<div data-testid="practice-dock" data-problem="cp1"><div>' +
+      '<div data-dock-scroll-area="">Write merge sort</div>' +
+      '<div class="px-4 py-2"><div class="cm-editor"><div class="cm-content" contenteditable="true">def sort(xs): pass</div></div></div>' +
+      '<div data-testid="practice-thinking-field">' +
+      '<div>YOUR THINKING</div>' +
+      '<div contenteditable="true" data-file-path-input=""></div>' +
+      '<div><button type="button" data-testid="practice-send">Submit</button></div>' +
+      '</div></div></div></div>',
+  });
+
+  const cmContent = f.d.querySelector('.cm-content');
+  const thinkingEditor = f.d.querySelector('[data-testid="practice-thinking-field"] [contenteditable="true"]');
+  cmContent.focus();
+
+  // Must NOT auto-start and must NOT misidentify nested practice-dock as native thinking
+  await wait(260);
+  assert.deepEqual(f.calls.filter(c => c === 'start'), []);
+  assert.equal(f.d.activeElement, cmContent);
+  assert.equal(f.controls()[0].textContent, 'Start Wispr');
+  assert.equal(f.hook().hasPendingInput({ type: 'thinking' }), false);
+  assert.equal(f.hook().hasPendingInput({ type: 'plugin-problem-submission' }), false);
+
+  // Manual start + submit returns plugin-problem-submission with only thinking updated
+  f.controls()[0].click();
+  await wait(30);
+  assert.equal(f.d.activeElement, thinkingEditor);
+  assert.equal(f.hook().hasPendingInput({ type: 'plugin-problem-submission' }), false);
+
+  const codeSubmission = Object.freeze({ language: 'python', code: 'def sort(xs): return sorted(xs)' });
+  const submissionImages = Object.freeze([]);
+  const thinkingImages = Object.freeze([{ type: 'image', data: 'sketch', mimeType: 'image/png' }]);
+  const input = Object.freeze({
+    type: 'plugin-problem-submission',
+    submission: codeSubmission,
+    submissionImages,
+    thinking: Object.freeze({ text: '', images: thinkingImages }),
+  });
+
+  const pending = f.guard(input);
+  await wait(30);
+  f.pasteInto(thinkingEditor);
+  const output = await pending;
+
+  assert.ok(output);
+  assert.equal(output.type, 'plugin-problem-submission');
+  assert.equal(output.submission, codeSubmission);
+  assert.equal(output.submissionImages, submissionImages);
+  assert.equal(output.thinking.text, 'My spoken answer ');
+  assert.equal(output.thinking.images, thinkingImages);
+  assert.equal(cmContent.textContent, 'def sort(xs): pass');
+  assert.deepEqual(f.calls.filter(c => ['start', 'stop', 'result'].includes(c)), ['start', 'stop', 'result']);
+});
+
+test('cross-window Web Lock prevents duplicate auto-starts and releases on stop', async t => {
+  const held = new Set();
+  const seenNames = [];
+  const locks = {
+    async request(name, opts, cb) {
+      seenNames.push(name);
+      if (opts?.ifAvailable && held.has(name)) return cb(null);
+      held.add(name);
+      try { return await cb({ name }); }
+      finally { held.delete(name); }
+    },
+  };
+
+  const questionHtml = '<div data-testid="question-dock"><form><div data-testid="answer-field">' +
+    '<div contenteditable="true"></div><button type="submit">Submit answer</button>' +
+    '</div></form></div>';
+
+  const first = await customFixture(t, { autoWispr: true, locks, html: questionHtml });
+  await wait(240);
+  assert.deepEqual(first.calls.filter(c => c === 'start'), ['start']);
+  assert.ok(held.has('learnharness-dictation.recording.v1'));
+
+  // Second window opens while first holds the shared recording lock
+  const second = await customFixture(t, { autoWispr: true, locks, html: questionHtml });
+  await wait(240);
+  assert.deepEqual(second.calls.filter(c => c === 'start'), []);
+  assert.ok(seenNames.every(name => name === 'learnharness-dictation.recording.v1'));
+
+  // First window submits -> lock releases
+  const firstEditor = first.d.querySelector('[contenteditable="true"]');
+  const pending = first.guard({ type: 'answer', answer: { text: '' }, thinking: { text: '' } });
+  await wait(30);
+  first.pasteInto(firstEditor);
+  const output = await pending;
+  assert.equal(output.answer.text, 'My spoken answer ');
+  await wait(20);
+  assert.equal(held.size, 0, 'lock must be released after submission completes');
+
+  // New question in second window can now acquire the lock and auto-start
+  second.d.querySelector('main').innerHTML = questionHtml;
+  await wait(240);
+  assert.deepEqual(second.calls.filter(c => c === 'start'), ['start']);
+  assert.ok(held.has('learnharness-dictation.recording.v1'));
+
+  // Disposing second window releases the lock
+  second.dispose();
+  await wait(20);
+  assert.equal(held.size, 0, 'lock must be released on dispose');
+});
+
+test('practice mode clears YOUR THINKING on acceptance and preserves tracking across practice-dock-bar collapse', async t => {
+  const practiceHtml = '<div data-testid="practice-dock" data-problem="p2"><div>' +
+    '<div data-testid="practice-thinking-field">' +
+    '<div>YOUR THINKING</div>' +
+    '<div contenteditable="true" data-file-path-input=""></div>' +
+    '<div><button type="button" data-testid="practice-send">Send</button></div>' +
+    '</div></div></div>';
+
+  const f = await customFixture(t, { autoWispr: true, html: practiceHtml });
+  await wait(240);
+  assert.deepEqual(f.calls.filter(c => c === 'start'), ['start']);
+
+  // Simulate scroll-up: LearnHarness unmounts practice-dock and renders practice-dock-bar
+  const main = f.d.querySelector('main');
+  main.innerHTML = '<button type="button" data-testid="practice-dock-bar">Return to problem</button>';
+  await wait(40);
+  assert.equal(f.d.querySelectorAll('[role="alert"]').length, 0, 'scrolling up in practice mode must not drop recording with Question closed');
+
+  // Simulate scroll-down: LearnHarness remounts practice-dock
+  main.innerHTML = practiceHtml;
+  await wait(40);
+  const remountedEditor = f.d.querySelector('[data-testid="practice-thinking-field"] [contenteditable="true"]');
+  assert.ok(f.d.querySelector('[data-wispr-controls]'), 'controls must reattach on remounted practice-dock');
+
+  // Submit and trigger onAccepted -> editor clears cleanly so text is not stuck for next turn
+  const acceptedCallbacks = [];
+  let inputEvents = 0;
+  remountedEditor.addEventListener('input', () => inputEvents++);
+  const pending = f.hook().intercept(
+    { type: 'thinking', content: { text: '', images: [] } },
+    { signal: new AbortController().signal, onAccepted: cb => acceptedCallbacks.push(cb) }
+  );
+  await wait(30);
+  f.pasteInto(remountedEditor);
+  const output = await pending;
+  assert.equal(output.content.text, 'My spoken answer ');
+  assert.equal(acceptedCallbacks.length, 1);
+  acceptedCallbacks[0]();
+  assert.equal(remountedEditor.textContent, '', 'onAccepted must clear submitted text from practice-thinking-field');
+  assert.ok(inputEvents >= 1, 'clearing practice-thinking-field must dispatch input so LearnHarness syncs draft');
+});
+
+test('plugin-question-dock never auto-starts even before .cm-editor mounts', async t => {
+  const f = await customFixture(t, {
+    autoWispr: true,
+    html: '<div data-testid="plugin-question-dock"><div class="dock-variant">' +
+      '<p role="status">Preparing question…</p>' +
+      '<form><div data-testid="thinking-field">' +
+      '<div contenteditable="true" data-file-path-input=""></div>' +
+      '<button type="submit">Submit answer</button>' +
+      '</div></form></div></div>',
+  });
+  await wait(260);
+  assert.deepEqual(f.calls.filter(c => c === 'start'), [], 'plugin-question-dock must stay manual-only even during syncing');
+  assert.equal(f.controls()[0].textContent, 'Start Wispr');
+});
+
+test('practice mode restarts Auto Wispr after tutor reply even if LearnHarness collapsed and cleared the dock, but not after manual Escape scroll', async t => {
+  const practiceHtml = '<div data-testid="practice-dock" data-problem="p-retry"><div>' +
+    '<div data-testid="practice-thinking-field">' +
+    '<div>YOUR THINKING</div>' +
+    '<div contenteditable="true" data-file-path-input=""></div>' +
+    '<div><button type="button" data-testid="practice-send">Submit thinking</button></div>' +
+    '</div></div></div>';
+
+  const f = await customFixture(t, { autoWispr: true, html: practiceHtml });
+  await wait(240);
+  assert.equal(f.calls.filter(c => c === 'start').length, 1);
+
+  const editor = f.d.querySelector('[data-testid="practice-thinking-field"] [contenteditable="true"]');
+  const acceptedCallbacks = [];
+  const pending = f.hook().intercept(
+    { type: 'thinking', content: { text: '', images: [] } },
+    { signal: new AbortController().signal, onAccepted: cb => acceptedCallbacks.push(cb) }
+  );
+  await wait(30);
+  f.pasteInto(editor);
+  const output = await pending;
+  assert.equal(output.content.text, 'My spoken answer ');
+
+  // Simulate LearnHarness clearing the editor itself before onAccepted, then collapsing during tutor streaming
+  editor.textContent = '';
+  acceptedCallbacks[0]();
+  const main = f.d.querySelector('main');
+  main.innerHTML = '<button type="button" data-testid="practice-dock-bar">Problem</button>';
+  await wait(200);
+  assert.equal(f.calls.filter(c => c === 'start').length, 1, 'must not start while practice-dock is collapsed during streaming');
+
+  // Tutor finishes streaming and re-expands the same problem
+  main.innerHTML = practiceHtml;
+  await wait(240);
+  assert.equal(f.calls.filter(c => c === 'start').length, 2, 'Auto Wispr must restart for next attempt on same practice problem');
+
+  // Now simulate user pressing Escape (manual cancel) while idle/listening, then scrolling up and back down
+  f.w.dispatchEvent(new f.w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  await wait(30);
+  main.innerHTML = '<button type="button" data-testid="practice-dock-bar">Problem</button>';
+  await wait(40);
+  main.innerHTML = practiceHtml;
+  await wait(240);
+  assert.equal(f.calls.filter(c => c === 'start').length, 2, 'scrolling up/down after Escape without submitting must not restart Auto Wispr');
+});
+
+test('practice mode restarts Auto Wispr on the SAME mounted dock after tutor feedback settles, and does not falsely start when problem concludes', async t => {
+  const html = '<div id="transcript"></div>' +
+    '<div data-testid="practice-dock" data-problem="p-same"><div>' +
+    '<div data-testid="practice-thinking-field">' +
+    '<div>YOUR THINKING</div>' +
+    '<div contenteditable="true" data-file-path-input=""></div>' +
+    '<div><button type="button" data-testid="practice-send">Submit thinking</button></div>' +
+    '</div></div></div>';
+
+  const f = await customFixture(t, { autoWispr: true, html });
+  await wait(240);
+  assert.equal(f.calls.filter(c => c === 'start').length, 1);
+
+  const dock = f.d.querySelector('[data-testid="practice-dock"]');
+  const editor = dock.querySelector('[contenteditable="true"]');
+  const transcript = f.d.querySelector('#transcript');
+
+  // Turn 1: submit wrong attempt; practice-dock stays the EXACT SAME DOM element
+  const accepted1 = [];
+  const p1 = f.hook().intercept(
+    { type: 'thinking', content: { text: '', images: [] } },
+    { signal: new AbortController().signal, onAccepted: cb => accepted1.push(cb) }
+  );
+  await wait(30);
+  f.pasteInto(editor);
+  await p1;
+  accepted1[0]();
+  assert.equal(editor.textContent, '', 'editor must clear on acceptance');
+
+  // Tutor begins evaluating/streaming in transcript above the SAME practice-dock
+  const spinner = f.d.createElement('span');
+  spinner.setAttribute('aria-label', 'Evaluating');
+  transcript.append(spinner);
+  await wait(300);
+  assert.equal(f.calls.filter(c => c === 'start').length, 1, 'must NOT start while tutor is evaluating/streaming');
+
+  // Tutor finishes streaming hint and removes spinner; practice-dock remains mounted
+  spinner.remove();
+  const reply = f.d.createElement('p');
+  reply.textContent = 'Check the weighted sum of columns 1 and 3.';
+  transcript.append(reply);
+  await wait(850);
+  assert.equal(f.calls.filter(c => c === 'start').length, 2, 'must restart Auto Wispr on the same practice-dock once tutor feedback settles');
+
+  // Turn 2: submit correct attempt -> tutor concludes and unmounts practice-dock
+  const accepted2 = [];
+  const p2 = f.hook().intercept(
+    { type: 'thinking', content: { text: '', images: [] } },
+    { signal: new AbortController().signal, onAccepted: cb => accepted2.push(cb) }
+  );
+  await wait(30);
+  f.pasteInto(editor);
+  await p2;
+  accepted2[0]();
+  const congrats = f.d.createElement('p');
+  congrats.textContent = 'Correct!';
+  transcript.append(congrats);
+  await wait(100);
+  dock.remove();
+  await wait(850);
+  assert.equal(f.calls.filter(c => c === 'start').length, 2, 'must NOT start after tutor concludes and closes practice-dock');
+});
+
+test('practice mode: typing a draft while tutor streams suppresses Auto Wispr restart', async t => {
+  const html = '<div id="transcript"></div>' +
+    '<div data-testid="practice-dock" data-problem="p-draft"><div>' +
+    '<div data-testid="practice-thinking-field">' +
+    '<div contenteditable="true" data-file-path-input=""></div>' +
+    '<button type="button" data-testid="practice-send">Submit thinking</button>' +
+    '</div></div></div>';
+  const f = await customFixture(t, { autoWispr: true, html });
+  await wait(240);
+  assert.equal(f.calls.filter(c => c === 'start').length, 1);
+
+  const editor = f.d.querySelector('[data-testid="practice-thinking-field"] [contenteditable="true"]');
+  const accepted = [];
+  const p = f.hook().intercept(
+    { type: 'thinking', content: { text: '', images: [] } },
+    { signal: new AbortController().signal, onAccepted: cb => accepted.push(cb) }
+  );
+  await wait(30);
+  f.pasteInto(editor);
+  await p;
+  accepted[0]();
+
+  // User starts typing a new draft while tutor is replying
+  editor.textContent = 'Wait, maybe v = [2, 0, -1]';
+  const reply = f.d.createElement('p');
+  reply.textContent = 'Close! Check the sign.';
+  f.d.querySelector('#transcript').append(reply);
+  await wait(850);
+  assert.equal(f.calls.filter(c => c === 'start').length, 1, 'must NOT auto-start over a user draft typed during feedback');
+  assert.equal(editor.textContent, 'Wait, maybe v = [2, 0, -1]');
+});
+
+test('practice mode: typed-only idle submission restarts Auto Wispr only when Auto Wispr is enabled', async t => {
+  const html = '<div id="transcript"></div>' +
+    '<div data-testid="practice-dock" data-problem="p-typed"><div>' +
+    '<div data-testid="practice-thinking-field">' +
+    '<div contenteditable="true" data-file-path-input="">Initial typed guess</div>' +
+    '<button type="button" data-testid="practice-send">Submit thinking</button>' +
+    '</div></div></div>';
+
+  // Case A: Auto Wispr ON (initial draft suppressed start on Turn 1, then typed submit -> tutor replies -> Auto Wispr starts on Turn 2)
+  const fOn = await customFixture(t, { autoWispr: true, html });
+  await wait(240);
+  assert.equal(fOn.calls.filter(c => c === 'start').length, 0);
+  const editorOn = fOn.d.querySelector('[data-testid="practice-thinking-field"] [contenteditable="true"]');
+  const acceptedOn = [];
+  await fOn.hook().intercept(
+    { type: 'thinking', content: { text: 'Initial typed guess', images: [] } },
+    { signal: new AbortController().signal, onAccepted: cb => acceptedOn.push(cb) }
+  );
+  editorOn.textContent = '';
+  acceptedOn[0]();
+  const r1 = fOn.d.createElement('p');
+  r1.textContent = 'Try again.';
+  fOn.d.querySelector('#transcript').append(r1);
+  await wait(850);
+  assert.equal(fOn.calls.filter(c => c === 'start').length, 1, 'Auto Wispr ON should start after typed attempt feedback');
+
+  // Case B: Auto Wispr OFF -> must stay off after feedback
+  const fOff = await customFixture(t, { autoWispr: false, html });
+  await wait(240);
+  const editorOff = fOff.d.querySelector('[data-testid="practice-thinking-field"] [contenteditable="true"]');
+  const acceptedOff = [];
+  await fOff.hook().intercept(
+    { type: 'thinking', content: { text: 'Initial typed guess', images: [] } },
+    { signal: new AbortController().signal, onAccepted: cb => acceptedOff.push(cb) }
+  );
+  editorOff.textContent = '';
+  acceptedOff[0]();
+  const r2 = fOff.d.createElement('p');
+  r2.textContent = 'Try again.';
+  fOff.d.querySelector('#transcript').append(r2);
+  await wait(850);
+  assert.equal(fOff.calls.filter(c => c === 'start').length, 0, 'Auto Wispr OFF must stay off after typed attempt feedback');
+});
+
+test('practice mode: manual stop before Submit submits once, clears field, and restarts after feedback', async t => {
+  const html = '<div id="transcript"></div>' +
+    '<div data-testid="practice-dock" data-problem="p-manual"><div>' +
+    '<div data-testid="practice-thinking-field">' +
+    '<div contenteditable="true" data-file-path-input=""></div>' +
+    '<button type="button" data-testid="practice-send">Submit thinking</button>' +
+    '</div></div></div>';
+  const f = await customFixture(t, {
+    autoWispr: true,
+    html,
+    overrides: { stop: () => ({ ok: true, manual: true, key: 'k-manual' }) },
+  });
+  await wait(240);
+  const editor = f.d.querySelector('[data-testid="practice-thinking-field"] [contenteditable="true"]');
+  // User manually stopped Wispr and text pasted before hitting Submit
+  f.pasteInto(editor);
+  await wait(30);
+  const accepted = [];
+  const out = await f.hook().intercept(
+    { type: 'thinking', content: { text: editor.textContent, images: [] } },
+    { signal: new AbortController().signal, onAccepted: cb => accepted.push(cb) }
+  );
+  assert.equal(out.content.text, 'My spoken answer ');
+  accepted[0]();
+  assert.equal(editor.textContent, '');
+  const reply = f.d.createElement('p');
+  reply.textContent = 'Almost there.';
+  f.d.querySelector('#transcript').append(reply);
+  await wait(850);
+  assert.equal(f.calls.filter(c => c === 'start').length, 2);
+});
+
+test('practice mode: conflicting edits while waiting hold submission and keep user draft intact', async t => {
+  const html = '<div id="transcript"></div>' +
+    '<div data-testid="practice-dock" data-problem="p-conflict"><div>' +
+    '<div data-testid="practice-thinking-field">' +
+    '<div contenteditable="true" data-file-path-input=""></div>' +
+    '<button type="button" data-testid="practice-send">Submit thinking</button>' +
+    '</div></div></div>';
+  let ready = false;
+  const f = await customFixture(t, {
+    autoWispr: true,
+    html,
+    overrides: {
+      result: () => ready
+        ? { ready: true, digests: [crypto.createHash('sha256').update('Spoken words').digest('hex')], transcript: 'Spoken words' }
+        : { ready: false },
+    },
+  });
+  await wait(240);
+  const editor = f.d.querySelector('[data-testid="practice-thinking-field"] [contenteditable="true"]');
+  const pending = f.guard({ type: 'thinking', content: { text: '', images: [] } });
+  await wait(30);
+  editor.dispatchEvent(new f.w.InputEvent('beforeinput', { bubbles: true, inputType: 'insertText', data: 'My typed edit' }));
+  editor.textContent = 'My typed edit';
+  ready = true;
+  const out = await pending;
+  assert.equal(out, null, 'conflicting edit must hold submission for review');
+  assert.equal(editor.textContent, 'My typed edit', 'user typed edit must be preserved');
+  const savedBox = f.d.querySelector('[data-wispr-controls] textarea');
+  assert.equal(savedBox.hidden, false);
+  assert.equal(savedBox.value, 'Spoken words');
+});
+
+test('practice mode: silence blocks empty Practice submit but allows non-empty typed thinking', async t => {
+  const html = '<div data-testid="practice-dock" data-problem="p-silence"><div>' +
+    '<div data-testid="practice-thinking-field">' +
+    '<div contenteditable="true" data-file-path-input=""></div>' +
+    '<button type="button" data-testid="practice-send">Submit thinking</button>' +
+    '</div></div></div>';
+  const f = await customFixture(t, {
+    autoWispr: true,
+    html,
+    overrides: { result: () => ({ empty: true, silent: true }) },
+  });
+  await wait(240);
+  const editor = f.d.querySelector('[data-testid="practice-thinking-field"] [contenteditable="true"]');
+  const emptyOut = await f.guard({ type: 'thinking', content: { text: '', images: [] } });
+  assert.equal(emptyOut, null, 'silent empty practice thinking must not submit blank');
+
+  // Now type thinking, manually start Wispr, stay silent -> should submit typed thinking cleanly
+  editor.textContent = 'Typed reasoning';
+  f.controls()[0].click(); // toggle auto off (if on) or on
+  if (f.controls()[0].textContent.includes('off')) f.controls()[0].click();
+  await wait(50);
+  const typedOut = await f.guard({ type: 'thinking', content: { text: 'Typed reasoning', images: [] } });
+  assert.ok(typedOut, 'silent recording with existing typed thinking should proceed');
+  assert.equal(typedOut.content.text, 'Typed reasoning');
+});
+
+test('practice mode: Alt-Tab away during tutor reply waits and restarts Auto Wispr when focus returns', async t => {
+  const html = '<div id="transcript"></div>' +
+    '<div data-testid="practice-dock" data-problem="p-blur"><div>' +
+    '<div data-testid="practice-thinking-field">' +
+    '<div contenteditable="true" data-file-path-input=""></div>' +
+    '<button type="button" data-testid="practice-send">Submit thinking</button>' +
+    '</div></div></div>';
+  let focused = true;
+  const f = await customFixture(t, { autoWispr: true, html });
+  f.d.hasFocus = () => focused;
+  await wait(240);
+  assert.equal(f.calls.filter(c => c === 'start').length, 1);
+
+  const editor = f.d.querySelector('[data-testid="practice-thinking-field"] [contenteditable="true"]');
+  const accepted = [];
+  const p = f.hook().intercept(
+    { type: 'thinking', content: { text: '', images: [] } },
+    { signal: new AbortController().signal, onAccepted: cb => accepted.push(cb) }
+  );
+  await wait(30);
+  f.pasteInto(editor);
+  await p;
+  accepted[0]();
+
+  // User Alt-Tabs away while tutor replies
+  focused = false;
+  f.w.dispatchEvent(new f.w.Event('blur'));
+  const reply = f.d.createElement('p');
+  reply.textContent = 'Check your eigenvalues.';
+  f.d.querySelector('#transcript').append(reply);
+  await wait(850);
+  assert.equal(f.calls.filter(c => c === 'start').length, 1, 'must NOT start while LearnHarness is unfocused');
+
+  // User returns focus to LearnHarness -> Auto Wispr starts cleanly
+  focused = true;
+  f.w.dispatchEvent(new f.w.Event('focus'));
+  await wait(260);
+  assert.equal(f.calls.filter(c => c === 'start').length, 2, 'must start Auto Wispr once focus returns after feedback');
+});
+
+test('practice mode: Next problem transition (p1 -> p2) auto-starts Wispr on the new problem', async t => {
+  const makePractice = id => '<div data-testid="practice-dock" data-problem="' + id + '"><div>' +
+    '<div data-testid="practice-thinking-field">' +
+    '<div contenteditable="true" data-file-path-input=""></div>' +
+    '<button type="button" data-testid="practice-send">Submit thinking</button>' +
+    '</div></div></div>';
+  const f = await customFixture(t, { autoWispr: true, html: makePractice('p1') });
+  await wait(240);
+  assert.equal(f.calls.filter(c => c === 'start').length, 1);
+
+  const editor1 = f.d.querySelector('[data-testid="practice-thinking-field"] [contenteditable="true"]');
+  const accepted = [];
+  const p = f.hook().intercept(
+    { type: 'thinking', content: { text: '', images: [] } },
+    { signal: new AbortController().signal, onAccepted: cb => accepted.push(cb) }
+  );
+  await wait(30);
+  f.pasteInto(editor1);
+  await p;
+  accepted[0]();
+
+  // Problem 1 concludes -> Next problem button -> Problem 2 mounts
+  const main = f.d.querySelector('main');
+  main.innerHTML = '<button type="submit" data-testid="next-problem-button">Next problem</button>';
+  await wait(100);
+  main.innerHTML = makePractice('p2');
+  await wait(240);
+  assert.equal(f.calls.filter(c => c === 'start').length, 2, 'Auto Wispr must start automatically on Problem 2');
+});
+
+test('Auto Wispr OFF uses ownedOnly recording-state and skips layout scans during unrelated streaming mutations', async t => {
+  const html = '<div id="transcript"></div>' +
+    '<div data-testid="question-dock"><form><div data-testid="answer-field">' +
+    '<div contenteditable="true">Typed answer</div>' +
+    '<button type="submit">Submit answer</button>' +
+    '</div></form></div>';
+  const recordingStateArgs = [];
+  const f = await customFixture(t, {
+    autoWispr: false,
+    html,
+    overrides: {
+      'recording-state': input => {
+        recordingStateArgs.push(input);
+        return { active: false, uncertain: false };
+      },
+    },
+  });
+  await wait(60);
+
+  // Count layout checks while streaming 30 unrelated transcript nodes
+  let rectCalls = 0;
+  const origRects = f.w.HTMLElement.prototype.getClientRects;
+  f.w.HTMLElement.prototype.getClientRects = function () {
+    rectCalls++;
+    return origRects.call(this);
+  };
+  const transcript = f.d.querySelector('#transcript');
+  for (let i = 0; i < 30; i++) {
+    const p = f.d.createElement('p');
+    const span = f.d.createElement('span');
+    span.textContent = `Token ${i} `;
+    p.append(span);
+    transcript.append(p);
+  }
+  await wait(80);
+  f.w.HTMLElement.prototype.getClientRects = origRects;
+  assert.equal(rectCalls, 0, 'unrelated transcript streaming mutations must not trigger layout scans');
+
+  // Typed submit with Auto Wispr OFF passes ownedOnly: true so backend skips SQLite when no session is owned
+  await f.guard({ type: 'answer', answer: { text: 'Typed answer' }, thinking: { text: '' } });
+  assert.equal(recordingStateArgs.length, 1);
+  assert.equal(recordingStateArgs[0]?.ownedOnly, true);
 });

@@ -177,7 +177,18 @@ export function activate(ctx) {
     cancel();
   }
 
-  const observer = new MutationObserver(scan);
+  function relevant(record) {
+    const el = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+    if (!el) return true;
+    if (el.closest('[data-testid="dictation-meter"]')) return false;
+    if (record.type === 'characterData' && !el.closest(dockSelector)) return false;
+    if (record.type === 'attributes' && record.attributeName === 'style' &&
+        !el.closest(dockSelector) && !el.matches(dockSelector) && !el.querySelector(dockSelector) &&
+        !el.closest(toggleSelector) && !el.matches('dialog, [role="dialog"]')) return false;
+    return true;
+  }
+
+  const observer = new MutationObserver(records => { if (records.some(relevant)) scan(); });
   observer.observe(document.body, { subtree: true, childList: true, characterData: true,
     attributes: true, attributeFilter: ['aria-label', 'disabled', 'aria-disabled', 'class',
       'style', 'hidden', 'aria-hidden', 'inert', 'contenteditable', 'readonly', 'open'] });

@@ -2,9 +2,11 @@
   "apiVersion": 1,
   "id": "wispr-desktop",
   "name": "Wispr Flow dictation",
-  "version": "1.2.10",
-  "minAppVersion": "0.8.0",
-  "description": "Use Wispr Flow for Dictate or enable automatic recording on built-in questions in plugin settings.",
+  "version": "1.3.0",
+  "minAppVersion": "0.9.0",
+  "author": "Kian Ledwidge",
+  "icon": "mic",
+  "description": "Unofficial Windows integration for Wispr Flow in LearnHarness, with optional automatic recording on empty questions and transcript recovery.",
   "main": "main.js",
   "backend": "backend.cjs"
 }

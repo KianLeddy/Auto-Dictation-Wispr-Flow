@@ -1,20 +1,30 @@
 # Release plan
 
-Phase 3 is merged. Both plugins are development builds for LearnHarness 0.9.0. Use one at a time. Each plugin can ship independently once its checks pass.
+This repository is preparing for a **Wispr-first single-plugin public release (Option A)** targeting LearnHarness **Browse** catalog discovery for **Wispr Flow (`wispr-desktop`)** on Windows. The experimental **Auto Dictation (`auto-dictation`)** plugin remains in `plugins/auto-dictation/` (not bundled in Wispr Flow releases; LearnHarness `0.9.2` fixed the earlier Windows audio capture timeout via `#1497`).
 
-## Phase 4 - Desktop validation
+## Phase 4 - Desktop validation (Completed for isolated suites)
 
-Start with standalone Auto Dictation. Use the [test checklist](BACKLOG.md) and record the app version, engine, expected result and actual result for failures. Fix and retest lost speech, duplicate starts, accidental submissions and recording that continues after exit before packaging.
+See [PHASE-4-VALIDATION.md](PHASE-4-VALIDATION.md) for the LearnHarness `0.9.0` isolated desktop validation results (17/17 Auto Dictation, 6/6 Wispr Flow failure modes, 184/184 automated tests at Phase 4), defects fixed, and live LearnHarness `0.9.1` real-microphone findings.
 
-See [PHASE-4-VALIDATION.md](PHASE-4-VALIDATION.md) for the LearnHarness 0.9.0 isolated desktop validation results (17/17 Auto Dictation, 6/6 Wispr Flow failure modes, 184/184 automated tests), defects fixed, and the two remaining live physical-mic / live-Wispr checks.
+## Phase 5 - Packaging and clean-profile validation (Completed)
 
-## Phase 5 - Packaging and beta
+- Added [MIT License](../LICENSE) and decoupled independent plugin versioning (`wispr-desktop` `1.3.0`, `auto-dictation` `0.1.0`) with `author` and `icon` manifest metadata.
+- Built zero-dependency, LearnHarness-compliant ZIP packager and preflight validator ([scripts/package.cjs](../scripts/package.cjs)). `npm run package:wispr` produces `release/wispr-desktop-<version>.zip` and a clean Wispr-only `release/SHA256SUMS.txt` (while `npm run package` packages all plugins).
+- Verified packaged archives in a clean isolated **LearnHarness 0.9.2** profile (5/5 passed: fresh install via Windows `Expand-Archive`, disabled-by-default discovery, activation + `settings.json` persistence across restart, rollback `1.3.0 → 1.2.10`, upgrade `1.2.10 → 1.3.0`, and switching/coexistence), plus 13/13 Wispr Flow E2E, 6/6 Wispr failure-mode E2E, and 198/198 unit tests.
+- **Release order decision (Option A — Wispr-first catalog release):**
+  - LearnHarness Browse catalog discovery (`learnharness-plugin` topic) requires one public repository per plugin with **exactly one ZIP asset** per GitHub Release. This repository therefore focuses its public Browse listing and releases on **Wispr Flow (`wispr-desktop`)**; if/when `auto-dictation` ships to Browse later (now unblocked on LearnHarness `0.9.2+`), it will move to its own repository.
 
-Prepare a separate versioned archive and installation guide for each plugin. Test each archive on a clean Windows profile, upgrade an existing installation and verify rollback. Start with Auto Dictation if Wispr-specific privacy or compatibility questions remain open.
+## Phase 6 - Public release readiness (In progress)
 
-## Phase 6 - Public release
+**Prepared:**
+- **Wispr Flow feature readiness:** Dynamic hands-free shortcut auto-detection (default `Ctrl + Win + Space` or any custom Wispr Flow hands-free shortcut), in-Settings **Check Wispr setup** 4-point diagnostics, Auto Wispr on Teaching questions & Practice mode, and manual thinking-field controls on Coding Questions (never auto-dictating into code).
+- **Browse listing & docs:** Rewrote root [README.md](../README.md) as a clean LearnHarness Browse listing for `wispr-desktop` (no external images, clear privacy/local-access disclosures and known limitations) and aligned [plugins/wispr-flow/README.md](../plugins/wispr-flow/README.md) and [docs/INSTALL-AND-ROLLBACK.md](INSTALL-AND-ROLLBACK.md).
+- **CI & issue reporting:** Added Windows GitHub Actions CI ([.github/workflows/wispr-ci.yml](../.github/workflows/wispr-ci.yml)) to build `WindowsShortcut.exe`, run tests, package/preflight `wispr-desktop-*.zip`, and upload release artifacts without silently publishing releases; added [.github/ISSUE_TEMPLATE/bug_report.md](../.github/ISSUE_TEMPLATE/bug_report.md).
+- **Git history privacy audit:** Completed read-only audit of all commits, refs, and tracked files — clean of local paths, private transcripts, API keys/tokens, private study/course names, and personal email addresses.
 
-Review the licence, permissions and public repository contents. Publish only the plugin builds that passed the checklist. Include supported versions, known issues, recovery steps and a way to report problems. Recheck each new LearnHarness version before claiming compatibility.
+**Remaining gates before publishing:**
+1. Review the staged draft `v1.3.0` GitHub Release (with `wispr-desktop-1.3.0.zip` and SHA-256 checksum) and publish once satisfied with live Wispr Flow verification.
+2. After publishing, test deleting and re-downloading `wispr-desktop-1.3.0.zip` directly from GitHub on Windows.
 
 ## Evidence from Phase 3
 
